@@ -1,0 +1,41 @@
+===================================================================
+  CHỈNH NGHIÊNG AI — TỰ ĐỘNG XOAY & CÂN ĐƯỜNG THẲNG (OFFLINE PRO)
+===================================================================
+
+1. CÁCH CHẠY NHANH TRÊN WINDOWS (KHÔNG CẦN BIẾT CODE)
+   - Giải nén toàn bộ thư mục này vào ổ đĩa (ví dụ: D:\ChinhNghiengAI).
+   - Bấm đúp vào file:  1_CaiDat_Va_Chay.bat
+     (Lần đầu chạy sẽ tự tải thư viện PySide6, OpenCV, Pillow mất ~1 phút;
+      từ lần thứ 2 trở đi bấm là mở ngay lập tức, chạy 100% offline).
+
+2. CÁCH ĐÓNG GÓI THÀNH 1 FILE .EXE ĐỘC LẬP
+   - Sau khi đã chạy thử thành công bước 1, bấm đúp vào:  2_DongGoi_EXE.bat
+   - Chờ 1-2 phút sẽ ra file:  dist\ChinhNghiengAI.exe
+   - Có thể copy file .exe này ra Desktop để dùng lâu dài.
+
+3. TÍNH NĂNG NỔI BẬT
+   - Giao diện Dark Mode 3 cột tối ưu duyệt hàng trăm ảnh nhanh bằng phím mũi tên.
+   - So sánh trực quan: Kéo rèm (Split), Song song (Side-by-Side), giữ phím Space xem ảnh gốc.
+   - 2 Chế độ Cổng An Toàn (Safety Gate):
+       * An toàn (Tiệc / Phóng sự cưới): Chỉ tự xoay trong ±4.8°, tự giữ nguyên ảnh
+         ngồi trong ô tô / góc máy động / cảnh không rõ đường thẳng.
+       * Kiến trúc (Nhà cửa / Phông rộng): Nắn mạnh hơn tới ±9.0° và khử đổ dọc tốt hơn.
+   - Tự động khử đổ dọc (Vertical Keystone) cho ảnh chụp góc rộng (24-28mm).
+   - Bảo vệ đầu & khuôn mặt (Face-Safe Crop): Cảnh báo màu vàng nếu xoay làm cắt phạm
+     đỉnh đầu người đứng sát mép khung hình + tùy chọn tự động giảm góc xoay.
+   - Cắt khung không viền đen (Zero Black Border): Chọn giữa "Giữ đúng tỷ lệ gốc" (3:2 / 2:3)
+     hoặc "Tối đa diện tích ảnh".
+   - Xuất hàng loạt đa luồng (mặc định 4 luồng CPU):
+       * Nội suy Lanczos4 cao cấp + JPG 4:4:4 (subsampling=0) chất lượng 98%.
+       * Giữ nguyên hồ sơ màu (ICC Profile) & EXIF gốc.
+       * Ảnh nào giữ nguyên (0°) sẽ copy thẳng file gốc (0% suy hao nén lại).
+       * Lưu vào thư mục con _Straightened, tuyệt đối không ghi đè làm hỏng ảnh gốc.
+
+4. PHÍM TẮT NHANH
+   - ↑ / ↓   : Chuyển ảnh trước / sau
+   - Giữ Space: Xem nhanh ảnh gốc (Before)
+   - A       : Phân tích & cân tự động ảnh hiện tại
+   - R       : Đặt lại ảnh hiện tại về gốc (0°)
+   - G       : Bật / tắt lưới và đường gióng xanh
+   - 1 / 2 / 3: Đổi chế độ xem Kéo rèm / Song song / Ảnh sau
+   - Lăn chuột: Phóng to / thu nhỏ ảnh | Nháy đúp: Vừa khung hình

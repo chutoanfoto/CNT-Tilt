@@ -1,0 +1,6 @@
+{
+  "version": "7.6.0",
+  "download_url": "https://github.com/TEN_GITHUB_CUA_BAN/CNT-Tilt/releases/download/v7.6.0/CNT.Tilt.exe",
+  "notes": "- Nâng cấp AI GeoCalib Siêu kỹ (512px + EXIF + Flip-TTA + Kiểm tra 2 vòng).\n- Tối ưu lại giao diện & tên nút gọn gàng hơn.\n- Thêm tính năng tự cập nhật 1 chạm ngay trong ứng dụng.",
+  "sha256": ""
+}
