@@ -42,7 +42,7 @@ jobs:
           }
 
       - name: Dong goi CNT Tilt.exe
-        run: python build_cnt_tilt.py
+        run: python build_cnt_tilt.py --no-open
 
       - name: Luu file EXE de tai thu
         uses: actions/upload-artifact@v4

@@ -1,0 +1,6 @@
+{
+  "version": "8.3.0",
+  "download_url": "https://github.com/chutoanfoto/CNT-Tilt/releases/download/v8.3.0/CNT.Tilt.exe",
+  "notes": "CNT Tilt v8.3.0 Studio Pro:\n- Bo cot 3 nut ben phai cho giao dien rong thoang, giu dung 1 bang lam viec duy nhat\n- Tinh gon che do quet con 2 nut: Nhanh & Chuan (bo nut Quet nhanh thua)\n- Sua sach loi giao dien: o nhap so (7%, 14%, 85%, 3.0%) sang ro khong bi che den, 4 nut loc ben trai xep luoi 2x2 khong cat chu, sua loi gach chan ky tu &\n- Cua so Xuat anh moi cuc gon, mac dinh Giu nguyen chat luong ban dau (khop dung luong, giu EXIF/ICC/DPI, copy thang 0°), gom tuy chon ky thuat vao muc Nang cao thu gon\n- Nang cap Gemini AI Online Pro: phan tich 1280px 3 truc (nghieng + doc + ngang), tu chon Anh kho / Toan bo, tu dong thu lai & du phong sang Flash\n- Tu cap nhat ngam 0% CMD + bat buoc khoi dong lai o 100% + 1 nut duy nhat dong goi EXE va day GitHub",
+  "sha256": ""
+}

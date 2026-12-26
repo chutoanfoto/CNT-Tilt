@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-CNT Tilt v8.2 Studio Pro — Automated Windows .EXE Builder (Balanced Black Brand + Tilt Emblem Icon)
+CNT Tilt v8.3 Studio Pro — Automated Windows .EXE Builder (Balanced Black Brand + Tilt Emblem Icon)
 Usage:
   1) Default (Single standalone file dist\CNT Tilt.exe):
      .venv\Scripts\python.exe build_cnt_tilt.py
-  2) Fast-start Portable Folder + ZIP (dist\CNT_Tilt_v8_2_Portable.zip):
+  2) Fast-start Portable Folder + ZIP (dist\CNT_Tilt_v8_3_Portable.zip):
      .venv\Scripts\python.exe build_cnt_tilt.py --portable
 """
 
@@ -22,9 +22,9 @@ from PIL import Image, ImageDraw, ImageFilter
 
 
 APP_NAME = "CNT Tilt"
-APP_VERSION = (8, 2, 0, 0)
+APP_VERSION = (8, 3, 0, 0)
 COMPANY_NAME = "Chu Toan Foto"
-FILE_DESC = "CNT Tilt v8.2 Studio Pro - Can Thang Goc Nghieng AI"
+FILE_DESC = "CNT Tilt v8.3 Studio Pro - Can Thang Goc Nghieng AI"
 BRAND_LOGO_FILES = ("studio_logo.png", "chutoanfoto2026 logo new.png")
 
 
@@ -34,7 +34,7 @@ def generate_cnt_tilt_icon(
     logo_path: str = "",
 ) -> str:
     """
-    CNT Tilt v8.2 Pure Studio Icon (2048x2048 4x supersampled):
+    CNT Tilt v8.3 Pure Studio Icon (2048x2048 4x supersampled):
       - Single deep obsidian black squircle with studio sheen & metallic rim
       - Centered straightening emblem: cyan tilted ghost frame + 4 white viewfinder corners
         + glowing gold horizon spirit-level bar & center precision reticle
@@ -287,7 +287,7 @@ def main() -> int:
     portable = "--portable" in sys.argv
 
     print("============================================================")
-    print(f"   DONG GOI PHAN MEM: {APP_NAME} v8.2 Studio Pro ({'PORTABLE ZIP' if portable else '1 FILE EXE DOC LAP'})")
+    print(f"   DONG GOI PHAN MEM: {APP_NAME} v8.3 Studio Pro ({'PORTABLE ZIP' if portable else '1 FILE EXE DOC LAP'})")
     print("============================================================")
 
     for req in ("app.py", "engine.py", "ui_icons.py"):
@@ -299,7 +299,7 @@ def main() -> int:
 
     logo_path = ""
 
-    print("[2/4] Tao Icon Studio Pro v8.2 (cnt_tilt.ico & cnt_tilt_512.png)...")
+    print("[2/4] Tao Icon Studio Pro v8.3 (cnt_tilt.ico & cnt_tilt_512.png)...")
     ico_path = generate_cnt_tilt_icon(
         os.path.join(here, "cnt_tilt.ico"),
         os.path.join(here, "cnt_tilt_512.png"),
@@ -321,7 +321,7 @@ def main() -> int:
     if yunet_onnx:
         print(f"      -> Da nhung YuNet Face AI: {yunet_onnx}")
 
-    print("[3/4] Dang bien dich CNT Tilt v8.2 Studio Pro (mat khoang 1 - 2 phut)...")
+    print("[3/4] Dang bien dich CNT Tilt v8.3 Studio Pro (mat khoang 1 - 2 phut)...")
     cmd = build_command(ico_path, png_path, logo_path, ver_path, haar_xml, yunet_onnx, portable=portable)
     rc = subprocess.call(cmd)
     if rc != 0:
@@ -331,7 +331,7 @@ def main() -> int:
     dist_dir = os.path.join(here, "dist")
     if portable:
         folder_out = os.path.join(dist_dir, APP_NAME)
-        zip_out = os.path.join(dist_dir, "CNT_Tilt_v8_2_Portable.zip")
+        zip_out = os.path.join(dist_dir, "CNT_Tilt_v8_3_Portable.zip")
         print("[4/4] Dang nen thanh file ZIP de chia se...")
         with zipfile.ZipFile(zip_out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             for root_d, _, files in os.walk(folder_out):
@@ -343,7 +343,7 @@ def main() -> int:
         exe_out = os.path.join(dist_dir, f"{APP_NAME}.exe")
         if os.path.isfile(exe_out):
             print(f"\n[THANH CONG] File doc lap: {exe_out} ({os.path.getsize(exe_out)/(1024*1024):.1f} MB)")
-    if sys.platform.startswith("win") and os.path.isdir(dist_dir):
+    if sys.platform.startswith("win") and os.path.isdir(dist_dir) and ("--no-open" not in sys.argv):
         try:
             os.startfile(dist_dir)
         except Exception:

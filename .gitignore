@@ -4,6 +4,8 @@ __pycache__/
 build/
 dist/
 *.spec
+*.zip
+*.onnx
 version_info.txt
-_app_data_cnt_pick/
 _app_data_cnt_tilt/
+CNT_Tilt_v*/

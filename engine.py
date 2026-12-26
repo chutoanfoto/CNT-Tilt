@@ -53,7 +53,7 @@ SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".bmp
 #   Ví dụ: "https://api.github.com/repos/TEN_GITHUB/CNT-Tilt/releases/latest"
 # Hoặc link tới file version.json trực tiếp (GitHub Raw / web tĩnh):
 #   Ví dụ: "https://raw.githubusercontent.com/TEN_GITHUB/CNT-Tilt/main/version.json"
-APP_VERSION_STR = "8.2.0"
+APP_VERSION_STR = "8.3.0"
 DEFAULT_UPDATE_URL = "https://api.github.com/repos/chutoanfoto/CNT-Tilt/releases/latest"
 
 
@@ -81,6 +81,7 @@ class WatermarkConfig:
 class AnalysisResult:
     detected_angle: float = 0.0
     detected_v_tilt: float = 0.0
+    detected_h_tilt: float = 0.0
     confidence: float = 0.0         # 0.0 .. 1.0
     status: str = "skipped"         # "straightened", "skipped", "warning"
     reason: str = ""
@@ -98,6 +99,9 @@ class AnalysisResult:
     crop_loss_pct: float = 0.0
     applied_angle: float = 0.0
     applied_v_tilt: float = 0.0
+    applied_h_tilt: float = 0.0
+    online_anchor: str = ""
+    online_model_used: str = ""
 
 
 @dataclass
@@ -2114,69 +2118,166 @@ def _parse_json_from_llm(text: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-def test_gemini_api_key(api_key: str, model: str = "gemini-2.5-flash") -> Tuple[bool, str]:
+GEMINI_ONLINE_MODELS: List[Tuple[str, str]] = [
+    ("gemini-2.5-pro",        "Gemini 2.5 Pro — Siêu chính xác ★"),
+    ("gemini-2.5-flash",      "Gemini 2.5 Flash — Nhanh & chuẩn"),
+    ("gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite — Tiết kiệm"),
+]
+
+
+def _normalize_gemini_model_id(model: str) -> str:
+    raw = str(model or "gemini-2.5-pro").strip()
+    if " — " in raw:
+        raw = raw.split(" — ", 1)[0].strip()
+    if raw.startswith("models/"):
+        raw = raw[7:].strip()
+    return raw or "gemini-2.5-pro"
+
+
+def test_gemini_api_key(api_key: str, model: str = "gemini-2.5-pro") -> Tuple[bool, str]:
     if not api_key or not api_key.strip():
         return False, "Chưa nhập Gemini API Key."
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key.strip()}"
-    payload = {"contents": [{"parts": [{"text": "Reply with only OK"}]}], "generationConfig": {"maxOutputTokens": 10}}
+    m_id = _normalize_gemini_model_id(model)
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{m_id}:generateContent?key={api_key.strip()}"
+    payload = {
+        "contents": [{"parts": [{"text": "Reply with only OK"}]}],
+        "generationConfig": {"maxOutputTokens": 12, "temperature": 0.0},
+    }
     req = urllib.request.Request(
         url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST"
     )
+    t0 = time.perf_counter()
     try:
-        with urllib.request.urlopen(req, timeout=12) as resp:
+        with urllib.request.urlopen(req, timeout=14) as resp:
             body = json.loads(resp.read().decode("utf-8"))
             if "candidates" in body:
-                return True, f"Kết nối thành công tới {model}! AI Online đã sẵn sàng."
+                ms = int((time.perf_counter() - t0) * 1000)
+                return True, f"Kết nối thành công tới {m_id} ({ms} ms)! Gemini AI Online Pro đã sẵn sàng."
             return False, "Phản hồi không hợp lệ từ Gemini API."
     except urllib.error.HTTPError as e:
-        err_msg = e.read().decode("utf-8", errors="ignore")[:220]
-        return False, f"Lỗi HTTP {e.code}: {err_msg}"
+        err_msg = e.read().decode("utf-8", errors="ignore")[:240]
+        if e.code == 400 and "API_KEY_INVALID" in err_msg:
+            return False, "API Key không hợp lệ — hãy kiểm tra lại key lấy từ aistudio.google.com."
+        if e.code == 429:
+            return False, f"Model {m_id} đang chạm giới hạn tốc độ (HTTP 429). Bạn có thể chuyển sang gemini-2.5-flash."
+        return False, f"Lỗi HTTP {e.code} ({m_id}): {err_msg}"
     except Exception as e:
         return False, f"Không thể kết nối mạng: {e}"
 
 
 def query_online_ai_refine(
-    proxy_bgr: np.ndarray, cv_angle: float, cv_v_tilt: float, cv_conf: float, mode: str, api_key: str, model: str = "gemini-2.5-flash"
+    proxy_bgr: np.ndarray,
+    cv_angle: float,
+    cv_v_tilt: float,
+    cv_conf: float,
+    mode: str,
+    api_key: str,
+    model: str = "gemini-2.5-pro",
+    auto_keystone: bool = False,
+    faces_norm: Optional[List[Tuple[float, float, float, float]]] = None,
+    max_angle_limit: float = 5.0,
 ) -> Optional[Dict[str, Any]]:
+    """
+    Gemini AI Vision Pro Straightening Engine:
+      - Sends crisp 1280px Q=88 image + scene context, face edge-proximity telemetry & offline GeoCalib baseline
+      - Returns precise 3-axis geometry (roll, vertical keystone, horizontal perspective) + anchor feature + Vietnamese reason
+      - Automatic smart retry & graceful fallback (gemini-2.5-pro -> gemini-2.5-flash) on HTTP 429/500/503!
+    """
     if not api_key or not api_key.strip():
         return None
     h, w = proxy_bgr.shape[:2]
-    if max(w, h) > 768:
-        s = 768.0 / float(max(w, h))
+    cap_dim = 1280
+    if max(w, h) > cap_dim:
+        s = float(cap_dim) / float(max(w, h))
         thumb = cv2.resize(proxy_bgr, (int(w * s), int(h * s)), interpolation=cv2.INTER_AREA)
     else:
         thumb = proxy_bgr
-    ok_enc, buf = cv2.imencode(".jpg", thumb, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+    ok_enc, buf = cv2.imencode(".jpg", thumb, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
     if not ok_enc:
         return None
     b64_img = base64.b64encode(buf.tobytes()).decode("ascii")
 
-    prompt = (
-        "You are an expert wedding & architectural photo straightening AI.\n"
-        f"Mode: {'Wedding Photojournalism Safe (max +-4.5 deg)' if normalize_scene_mode(mode) == 'wedding' else ('Event/Stage Backdrop (max +-7 deg)' if normalize_scene_mode(mode) == 'event' else 'Graduation Group Safe-Edges (max +-5 deg)')}.\n"
-        f"Offline CV measured: roll_angle={cv_angle:+.2f} deg (positive = rotate CCW to fix clockwise tilt), "
-        f"vertical_keystone={cv_v_tilt:+.2f}, cv_confidence={cv_conf:.2f}.\n"
-        "Inspect true architectural verticals or horizon. Decide if it should be straightened or kept untouched.\n"
-        "Return ONLY valid JSON:\n"
-        '{"should_straighten": true/false, "use_cv_angle": true/false, '
-        '"recommended_angle_deg": float, "recommended_v_tilt": float, '
-        '"confidence": float_0_to_1, "reason_vi": "1 câu giải thích ngắn gọn bằng tiếng Việt"}'
+    mode_norm = normalize_scene_mode(mode)
+    mode_desc = {
+        "wedding":    f"Wedding Photojournalism (protect faces/heads/veils/dresses; ignore draped curtains & leaning guests; max roll ±{max_angle_limit:.1f}°)",
+        "event":      f"Event / Stage / Architectural Backdrop (align stage pillars, LED screens, doorframes cleanly; max roll ±{max_angle_limit:.1f}°)",
+        "graduation": f"Graduation Group Photo (strictly protect people at left/right/top edges; minimal crop loss; max roll ±{max_angle_limit:.1f}°)",
+    }.get(mode_norm, f"Studio Photo Straightening (max roll ±{max_angle_limit:.1f}°)")
+
+    n_faces = len(faces_norm or [])
+    near_edge_faces = 0
+    for fx, fy, fw, fh in (faces_norm or []):
+        if fx < 0.09 or (fx + fw) > 0.91 or fy < 0.08:
+            near_edge_faces += 1
+
+    keystone_rule = (
+        "Vertical keystone & subtle horizontal perspective ARE enabled (v_tilt/h_tilt in -10..+10; use 0 if unnecessary)."
+        if auto_keystone else
+        "Keystone is OFF — set recommended_v_tilt=0.0 and recommended_h_tilt=0.0 unless critical."
     )
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key.strip()}"
+
+    prompt = (
+        "You are a Master Wedding & Architectural Photo Straightening Vision AI (CNT Tilt Pro).\n"
+        f"Scene Profile: {mode_desc}\n"
+        f"Image: {w}x{h} ({'Portrait' if h > w else 'Landscape'}), detected_faces={n_faces} (near_edges={near_edge_faces}).\n"
+        f"Offline GeoCalib+CV Baseline: roll_angle={cv_angle:+.2f} deg "
+        f"(SIGN CONVENTION: POSITIVE angle rotates image COUNTER-CLOCKWISE to fix a clockwise tilt; "
+        f"NEGATIVE angle rotates image CLOCKWISE to fix a counter-clockwise tilt), "
+        f"v_tilt={cv_v_tilt:+.2f}, offline_confidence={cv_conf:.2f}.\n"
+        f"{keystone_rule}\n"
+        "TASK:\n"
+        "1. Identify true gravity verticals (wall edges, door/window frames, pillars, backdrop edges, table legs) "
+        "or true horizontal references (horizon, stage floor, backdrop top bar). Ignore curved curtains, diagonal stairs, tilted heads, or foreground people.\n"
+        "2. Verify if the offline GeoCalib angle is accurate or wrong (especially wrong sign or over-rotation!). "
+        "If the photo is already level (< 0.30 deg) or is an intentional Dutch-angle artistic shot, set should_straighten=false.\n"
+        "3. Return ONLY strict JSON:\n"
+        '{"should_straighten": true/false, "use_cv_angle": true/false, '
+        '"recommended_angle_deg": float, "recommended_v_tilt": float, "recommended_h_tilt": float, '
+        '"anchor_feature": "short Vietnamese anchor name e.g. Cột tường / Khung backdrop / Chân trời", '
+        '"confidence": float_0_to_1, "reason_vi": "1 câu giải thích ngắn gọn, dễ hiểu bằng tiếng Việt"}'
+    )
+
+    primary_model = _normalize_gemini_model_id(model)
+    fallback_chain = [primary_model]
+    if primary_model != "gemini-2.5-flash":
+        fallback_chain.append("gemini-2.5-flash")
+
     payload = {
         "contents": [{"parts": [{"text": prompt}, {"inline_data": {"mime_type": "image/jpeg", "data": b64_img}}]}],
-        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 260, "responseMimeType": "application/json"},
+        "generationConfig": {
+            "temperature": 0.08,
+            "maxOutputTokens": 380,
+            "responseMimeType": "application/json",
+        },
     }
-    req = urllib.request.Request(
-        url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST"
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=18) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-            text = body["candidates"][0]["content"]["parts"][0]["text"]
-            return _parse_json_from_llm(text)
-    except Exception:
-        return None
+    raw_payload = json.dumps(payload).encode("utf-8")
+
+    for m_idx, m_try in enumerate(fallback_chain):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{m_try}:generateContent?key={api_key.strip()}"
+        max_attempts = 2 if m_idx == 0 else 1
+        for attempt in range(max_attempts):
+            req = urllib.request.Request(
+                url, data=raw_payload, headers={"Content-Type": "application/json"}, method="POST"
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=22) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                    cand = (body.get("candidates") or [{}])[0]
+                    parts = (cand.get("content") or {}).get("parts") or []
+                    text = "".join(str(pt.get("text", "")) for pt in parts if isinstance(pt, dict))
+                    parsed = _parse_json_from_llm(text)
+                    if isinstance(parsed, dict):
+                        parsed["_model_used"] = m_try
+                        return parsed
+            except urllib.error.HTTPError as e:
+                if e.code in (429, 500, 502, 503, 504):
+                    time.sleep(0.8 * (attempt + 1))
+                    continue
+                break
+            except Exception:
+                time.sleep(0.5)
+                continue
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -2202,7 +2303,8 @@ def analyze_image(
     max_crop_loss_pct: float = 8.0,
     online_ai: bool = False,
     api_key: str = "",
-    online_model: str = "gemini-2.5-flash",
+    online_model: str = "gemini-2.5-pro",
+    online_strategy: str = "all",  # "all" (every photo via Gemini Pro) or "smart" (escalate uncertain/skipped photos)
     ai_engine: str = "ultra",   # "ultra" (512px+EXIF+Flip-TTA+2-Pass), "balanced"/"auto" (384px+EXIF), "cv_fast"
     focal_35mm: Optional[float] = None,
     min_angle_deg: float = 0.35,
@@ -2458,32 +2560,67 @@ def analyze_image(
                     vt_gc = float(np.clip(raw_vt * damp, -max_vt, max_vt))
                     detected_v_tilt = vt_gc if abs(vt_gc) >= 0.80 else 0.0
 
+    detected_h_tilt = 0.0
     online_note = gc_note
+    need_online_call = False
     if online_ai and api_key.strip():
-        ai_json = query_online_ai_refine(proxy, final_angle, detected_v_tilt, confidence, mode, api_key, online_model)
+        if str(online_strategy or "all").lower() == "smart":
+            # Smart Pro Escalation: only query Gemini on low-confidence, skipped, or larger-angle frames
+            need_online_call = bool(offline_skip_reason) or (confidence < 0.74) or (abs(final_angle) >= 2.2)
+        else:
+            need_online_call = True
+
+    if need_online_call:
+        ai_json = query_online_ai_refine(
+            proxy,
+            final_angle,
+            detected_v_tilt,
+            confidence,
+            mode,
+            api_key,
+            online_model,
+            auto_keystone=auto_keystone,
+            faces_norm=faces,
+            max_angle_limit=max_allowed_angle,
+        )
         if ai_json is not None:
             res.engine_used = "hybrid_online"
+            m_used = str(ai_json.get("_model_used") or _normalize_gemini_model_id(online_model))
+            res.online_model_used = m_used
+            res.online_anchor = str(ai_json.get("anchor_feature") or "").strip()
             should_fix = bool(ai_json.get("should_straighten", True))
             ai_reason = str(ai_json.get("reason_vi", "")).strip()
-            ai_conf = float(np.clip(float(ai_json.get("confidence", 0.75)), 0.0, 1.0))
+            ai_conf = float(np.clip(float(ai_json.get("confidence", 0.80)), 0.0, 1.0))
+            short_m = "Gemini Pro" if "pro" in m_used.lower() else "Gemini Flash"
             if not should_fix:
                 res.detected_angle = clean_zero(round(final_angle, 2), 0.01)
                 res.detected_v_tilt = clean_zero(round(detected_v_tilt, 2), 0.01)
+                res.detected_h_tilt = 0.0
                 res.confidence = round(ai_conf, 3)
                 res.status = "skipped"
-                res.reason = f"[AI Online] Giữ nguyên: {ai_reason or 'Ảnh đã thẳng hoặc không cần xoay.'}"
+                res.reason = f"[{short_m}] Giữ nguyên: {ai_reason or 'Ảnh đã thẳng hoặc không cần xoay.'}"
                 return res
             else:
+                rec_ang = float(np.clip(float(ai_json.get("recommended_angle_deg", final_angle)), -max_allowed_angle, max_allowed_angle))
                 if not (bool(ai_json.get("use_cv_angle", True)) and not offline_skip_reason):
-                    final_angle = float(ai_json.get("recommended_angle_deg", final_angle))
-                    if auto_keystone:
-                        detected_v_tilt = float(ai_json.get("recommended_v_tilt", detected_v_tilt))
+                    final_angle = rec_ang
+                else:
+                    # Blend slightly if both agree on sign & are within 0.8 deg
+                    if (final_angle * rec_ang > 0) and abs(final_angle - rec_ang) <= 0.85:
+                        final_angle = 0.65 * final_angle + 0.35 * rec_ang
+                if auto_keystone:
+                    max_vt = 9.5 if mode_norm == "event" else 5.0
+                    detected_v_tilt = float(np.clip(float(ai_json.get("recommended_v_tilt", detected_v_tilt)), -max_vt, max_vt))
+                    raw_ht = float(ai_json.get("recommended_h_tilt", 0.0))
+                    detected_h_tilt = float(np.clip(raw_ht, -6.0, 6.0)) if abs(raw_ht) >= 0.9 else 0.0
                 confidence = max(confidence, ai_conf)
                 offline_skip_reason = ""
-                online_note = f" [AI Online: {ai_reason}]" if ai_reason else " [AI Online xác nhận]"
+                anc_tag = f" ({res.online_anchor})" if res.online_anchor else ""
+                online_note = f" [{short_m}{anc_tag}: {ai_reason}]" if ai_reason else f" [{short_m}{anc_tag}]"
 
     res.detected_angle = clean_zero(round(final_angle, 2), 0.01)
     res.detected_v_tilt = clean_zero(round(detected_v_tilt, 2), 0.01)
+    res.detected_h_tilt = clean_zero(round(detected_h_tilt, 2), 0.01)
     res.confidence = round(float(np.clip(confidence, 0.0, 1.0)), 3)
 
     if offline_skip_reason:
@@ -2501,6 +2638,7 @@ def analyze_image(
 
     applied_angle = 0.0 if abs(res.detected_angle) < 0.12 else res.detected_angle
     applied_v_tilt = res.detected_v_tilt
+    applied_h_tilt = res.detected_h_tilt
 
     # Hard Max-Crop-Loss Cap
     dampened_by_cap = False
@@ -2562,7 +2700,8 @@ def analyze_image(
 
     res.applied_angle = clean_zero(applied_angle, 0.05)
     res.applied_v_tilt = clean_zero(applied_v_tilt, 0.05)
-    final_loss, _ = _compute_crop_loss_and_edge_cuts(pw, ph, res.applied_angle, res.applied_v_tilt, 0.0, crop_mode=crop_mode)
+    res.applied_h_tilt = clean_zero(applied_h_tilt, 0.05)
+    final_loss, _ = _compute_crop_loss_and_edge_cuts(pw, ph, res.applied_angle, res.applied_v_tilt, res.applied_h_tilt, crop_mode=crop_mode)
     res.crop_loss_pct = round(final_loss, 1)
     if dampened_by_cap and not res.face_warning:
         online_note += f" [Hãm trần {cap_pct:.0f}%]"
@@ -3357,19 +3496,59 @@ def download_update_file(
         return False, f"Lỗi tải bản cập nhật: {exc}"
 
 
-def launch_windows_exe_self_update(new_exe_path: str) -> Tuple[bool, str]:
+def clean_pyinstaller_env() -> Dict[str, str]:
+    """Strips PyInstaller _MEI/_PYI env vars so a freshly spawned EXE runs as an isolated top-level app."""
+    env = os.environ.copy()
+    for k in list(env.keys()):
+        if k.startswith("_PYI_") or k.startswith("_MEI") or k in ("TCL_LIBRARY", "TK_LIBRARY"):
+            env.pop(k, None)
+    return env
+
+
+def _build_hidden_ps_update_b64(cur_exe: str, new_exe: str, bak_exe: str, pid: int) -> str:
+    """Builds a UTF-16LE Base64 PowerShell command (zero temp .bat/.ps1 files, full Vietnamese path safe)."""
+    def _ps_q(s: str) -> str:
+        return "'" + s.replace("'", "''") + "'"
+
+    ps_script = (
+        f"$pidOld = {int(pid)}; "
+        f"$cur = {_ps_q(cur_exe)}; "
+        f"$new = {_ps_q(new_exe)}; "
+        f"$bak = {_ps_q(bak_exe)}; "
+        "try { Wait-Process -Id $pidOld -Timeout 7 -ErrorAction SilentlyContinue } catch {}; "
+        "try { $p = Get-Process -Id $pidOld -ErrorAction SilentlyContinue; if ($p) { Stop-Process -Id $pidOld -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 450 } } catch {}; "
+        "Start-Sleep -Milliseconds 350; "
+        "$ok = $false; "
+        "for ($i = 0; $i -lt 30; $i++) { "
+        "  try { "
+        "    if (Test-Path -LiteralPath $bak) { Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }; "
+        "    if (Test-Path -LiteralPath $cur) { Move-Item -LiteralPath $cur -Destination $bak -Force }; "
+        "    Move-Item -LiteralPath $new -Destination $cur -Force; "
+        "    if (Test-Path -LiteralPath $cur) { $ok = $true; break }; "
+        "  } catch { Start-Sleep -Milliseconds 300 } "
+        "}; "
+        "if ($ok) { "
+        "  if (Test-Path -LiteralPath $bak) { Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }; "
+        "  Start-Process -FilePath $cur; "
+        "} else { "
+        "  if ((-not (Test-Path -LiteralPath $cur)) -and (Test-Path -LiteralPath $bak)) { Move-Item -LiteralPath $bak -Destination $cur -Force -ErrorAction SilentlyContinue }; "
+        "  if (Test-Path -LiteralPath $cur) { Start-Process -FilePath $cur }; "
+        "}"
+    )
+    return base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
+
+
+def launch_windows_exe_self_update(new_exe_path: str, target_version: str = "") -> Tuple[bool, str]:
     """
-    Spawns a tiny detached Windows batch updater that:
-      1) Waits until the current CNT Tilt.exe PID exits cleanly
-      2) Atomically replaces current CNT Tilt.exe with new_exe_path (keeping .bak fallback)
-      3) Relaunches the updated CNT Tilt.exe automatically
-      4) Deletes itself cleanly
-    All user projects, settings, presets & AI models in %LOCALAPPDATA%\\CNT_Tilt stay 100% untouched!
+    100% Silent, Zero-CMD-Window Windows Self-Updater (Windows 10 & Windows 11 Terminal safe):
+      - Primary (v8.3.0+): Launches the newly downloaded GUI-subsystem EXE with `--apply-self-update <pid> <cur_exe>`
+        so Windows NEVER opens any CMD or terminal window!
+      - Fallback: Hidden PowerShell `-EncodedCommand` with ONLY `CREATE_NO_WINDOW` + `SW_HIDE`.
     """
     if not sys.platform.startswith("win"):
         return False, "Tự thay thế file .exe chỉ hỗ trợ trên Windows."
     if not getattr(sys, "frozen", False):
-        return False, "Đang chạy từ mã nguồn Python (.py). Đóng gói .exe bằng build_cnt_tilt.py để dùng tự thay thế .exe."
+        return False, "Đang chạy từ mã nguồn Python (.py). Đóng gói .exe bằng 1_NUT_BUILD_EXE_VA_DAY_GITHUB.bat để dùng tự cập nhật."
     if not os.path.isfile(new_exe_path):
         return False, "Không tìm thấy file bản mới vừa tải."
 
@@ -3377,47 +3556,46 @@ def launch_windows_exe_self_update(new_exe_path: str) -> Tuple[bool, str]:
     new_exe = os.path.abspath(new_exe_path)
     bak_exe = cur_exe + ".bak"
     pid = os.getpid()
+    clean_env = clean_pyinstaller_env()
 
-    bat_path = os.path.join(get_app_data_dir(), "_cnt_tilt_apply_update.bat")
-    bat_script = f"""@echo off
-chcp 65001 >nul
-setlocal
-set "CUR_EXE={cur_exe}"
-set "NEW_EXE={new_exe}"
-set "BAK_EXE={bak_exe}"
-set "PID={pid}"
+    use_gui_self = (not target_version) or (parse_semver(target_version) >= (8, 3, 0))
+    if use_gui_self:
+        try:
+            subprocess.Popen(
+                [new_exe, "--apply-self-update", str(pid), cur_exe],
+                env=clean_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+            )
+            return True, "Đang cài đặt bản mới ngầm (không hiện CMD) và khởi động lại..."
+        except Exception:
+            pass
 
-:WAIT_EXIT
-tasklist /FI "PID eq %PID%" 2>nul | find "%PID%" >nul
-if not errorlevel 1 (
-    timeout /t 1 /nobreak >nul
-    goto WAIT_EXIT
-)
-timeout /t 1 /nobreak >nul
-
-if exist "%BAK_EXE%" del /f /q "%BAK_EXE%" >nul 2>&1
-move /y "%CUR_EXE%" "%BAK_EXE%" >nul 2>&1
-move /y "%NEW_EXE%" "%CUR_EXE%" >nul 2>&1
-
-if exist "%CUR_EXE%" (
-    if exist "%BAK_EXE%" del /f /q "%BAK_EXE%" >nul 2>&1
-    start "" "%CUR_EXE%"
-) else (
-    if exist "%BAK_EXE%" move /y "%BAK_EXE%" "%CUR_EXE%" >nul 2>&1
-    start "" "%CUR_EXE%"
-)
-del "%~f0" >nul 2>&1
-"""
     try:
-        with open(bat_path, "w", encoding="utf-8") as f:
-            f.write(bat_script)
+        enc_cmd = _build_hidden_ps_update_b64(cur_exe, new_exe, bak_exe, pid)
         CREATE_NO_WINDOW = 0x08000000
-        DETACHED_PROCESS = 0x00000008
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0
         subprocess.Popen(
-            ["cmd.exe", "/c", bat_path],
-            creationflags=CREATE_NO_WINDOW | DETACHED_PROCESS,
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle", "Hidden",
+                "-ExecutionPolicy", "Bypass",
+                "-EncodedCommand", enc_cmd,
+            ],
+            env=clean_env,
+            startupinfo=si,
+            creationflags=CREATE_NO_WINDOW,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             close_fds=True,
         )
-        return True, "Đang áp dụng bản cập nhật và tự khởi động lại..."
+        return True, "Đang cài đặt bản mới ngầm (không hiện CMD) và khởi động lại..."
     except Exception as exc:
         return False, f"Không thể khởi chạy trình thay thế bản mới: {exc}"

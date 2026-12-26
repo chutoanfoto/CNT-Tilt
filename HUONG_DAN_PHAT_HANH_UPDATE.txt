@@ -1,0 +1,16 @@
+========================================================================
+  CNT TILT v8.3 — HUONG DAN 1 NUT DUY NHAT (BUILD EXE & DAY GITHUB)
+========================================================================
+
+Tat ca moi lenh (tat app cu, chep de file giai nen, cai thu vien .venv,
+dong goi dist\CNT Tilt.exe, kiem tra loi code, commit, push main va
+day tag Release len GitHub) da duoc gom gon vao DUNG 1 FILE DUY NHAT:
+
+  >>>  1_NUT_BUILD_EXE_VA_DAY_GITHUB.bat  <<<
+
+CACH DUNG:
+  1. Giai nen file ZIP vao thu muc CNT Tilt cua ban (chon ghi de tat ca).
+  2. Nhay dup vao: 1_NUT_BUILD_EXE_VA_DAY_GITHUB.bat
+  3. Bam [Enter] 3 lan de chon [1] Build EXE + Day GitHub v8.3.0.
+  4. Xong! File dist\CNT Tilt.exe san sang dung ngay va GitHub Actions
+     se tu dong phat hanh ban cap nhat khong hien CMD cho may ban be!

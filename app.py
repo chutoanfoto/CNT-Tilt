@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-CNT Tilt v8.2 — Studio Auto Straightening Pro (Synced UI & Dual-Tone 3x Icons with CNT Pick v6.0)
+CNT Tilt v8.3 — Studio Auto Straightening Pro (Synced UI & Dual-Tone 3x Icons with CNT Pick v6.0)
   - Core Engine: Exact v7.7.0 reliable straightening & 3 scene modes (Phóng sự cưới / Sự kiện / Kỷ yếu)
   - Studio Obsidian Liquid Glass UX/UI + Studio Black Brand Icon
   - Live 60fps On-Photo AI Scanning FX (laser sweep, animated viewfinder brackets, glass HUD & snap flash)
@@ -11,11 +11,102 @@ from __future__ import annotations
 
 import math
 import os
+import shutil
 import subprocess
 import sys
 import threading
 import time
 import uuid
+
+
+def _clean_pyi_env_early() -> dict:
+    env = os.environ.copy()
+    for k in list(env.keys()):
+        if k.startswith("_PYI_") or k.startswith("_MEI") or k in ("TCL_LIBRARY", "TK_LIBRARY"):
+            env.pop(k, None)
+    return env
+
+
+def _handle_early_self_update_cli() -> None:
+    """Runs BEFORE importing Qt/OpenCV when CNT Tilt.exe.new swaps CNT Tilt.exe silently (0% CMD!)."""
+    if "--apply-self-update" not in sys.argv:
+        return
+    try:
+        idx = sys.argv.index("--apply-self-update")
+        old_pid = int(sys.argv[idx + 1])
+        target_exe = os.path.abspath(sys.argv[idx + 2])
+    except Exception:
+        os._exit(1)
+
+    cur_new_exe = os.path.abspath(sys.executable)
+    bak_exe = target_exe + ".bak"
+
+    if sys.platform.startswith("win") and old_pid > 0:
+        try:
+            import ctypes
+            SYNCHRONIZE = 0x00100000
+            PROCESS_TERMINATE = 0x0001
+            h_proc = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, False, old_pid)
+            if h_proc:
+                WAIT_OBJECT_0 = 0x00000000
+                rc = ctypes.windll.kernel32.WaitForSingleObject(h_proc, 7000)
+                if rc != WAIT_OBJECT_0:
+                    ctypes.windll.kernel32.TerminateProcess(h_proc, 0)
+                    ctypes.windll.kernel32.WaitForSingleObject(h_proc, 2500)
+                ctypes.windll.kernel32.CloseHandle(h_proc)
+        except Exception:
+            time.sleep(1.5)
+    time.sleep(0.35)
+
+    replaced = False
+    for _ in range(30):
+        try:
+            if os.path.exists(bak_exe):
+                try:
+                    os.remove(bak_exe)
+                except Exception:
+                    pass
+            if os.path.exists(target_exe):
+                os.replace(target_exe, bak_exe)
+            shutil.copy2(cur_new_exe, target_exe)
+            if os.path.isfile(target_exe) and os.path.getsize(target_exe) >= 1_000_000:
+                replaced = True
+                break
+        except Exception:
+            time.sleep(0.30)
+
+    if not replaced:
+        if (not os.path.exists(target_exe)) and os.path.exists(bak_exe):
+            try:
+                os.replace(bak_exe, target_exe)
+            except Exception:
+                pass
+    else:
+        try:
+            if os.path.exists(bak_exe):
+                os.remove(bak_exe)
+        except Exception:
+            pass
+
+    try:
+        relaunch_exe = target_exe if os.path.isfile(target_exe) else cur_new_exe
+        args = [relaunch_exe]
+        if replaced and os.path.normcase(cur_new_exe) != os.path.normcase(relaunch_exe):
+            args.extend(["--cleanup-update", cur_new_exe])
+        subprocess.Popen(
+            args,
+            env=_clean_pyi_env_early(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+    except Exception:
+        pass
+    os._exit(0)
+
+
+_handle_early_self_update_cli()
 from collections import OrderedDict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
@@ -445,7 +536,8 @@ class BatchAnalyzeWorker(QThread):
         online_ai: bool,
         api_key: str,
         online_model: str,
-        ai_engine: str = "auto",
+        online_strategy: str = "all",
+        ai_engine: str = "ultra",
         max_workers: int = 4,
         indices: Optional[List[int]] = None,
     ):
@@ -461,6 +553,7 @@ class BatchAnalyzeWorker(QThread):
         self.online_ai = online_ai
         self.api_key = api_key
         self.online_model = online_model
+        self.online_strategy = online_strategy
         self.ai_engine = ai_engine
         self.max_workers = 2 if (online_ai and api_key.strip()) else max(1, min(10, int(max_workers)))
         self.indices = indices if indices is not None else list(range(len(records)))
@@ -490,6 +583,7 @@ class BatchAnalyzeWorker(QThread):
                 online_ai=self.online_ai,
                 api_key=self.api_key,
                 online_model=self.online_model,
+                online_strategy=self.online_strategy,
                 ai_engine=self.ai_engine,
                 focal_35mm=meta.get("focal_35mm"),
             )
@@ -844,7 +938,7 @@ class _UpdateDownloadThread(QThread):
 
 
 class UpdateDialog(QDialog):
-    """1-Click In-App Auto-Updater Dialog for CNT Tilt (GitHub Releases API or version.json)."""
+    """1-Click Silent Zero-CMD Auto-Updater Dialog with TMV-Style Mandatory Restart at 100%."""
 
     def __init__(self, main_win: "MainWindow", initial_info: Optional[Dict[str, Any]] = None, parent=None):
         super().__init__(parent)
@@ -852,14 +946,21 @@ class UpdateDialog(QDialog):
         self._info: Optional[Dict[str, Any]] = initial_info
         self._chk_thread: Optional[_UpdateCheckThread] = None
         self._dl_thread: Optional[_UpdateDownloadThread] = None
-        self.setWindowTitle("Cập nhật — CNT Tilt")
-        self.resize(580, 350)
+        self._must_restart: bool = False
+        self._pending_exe_path: str = ""
+        self._restart_triggered: bool = False
+        self._restart_countdown: int = 3
+        self._restart_timer = QTimer(self)
+        self._restart_timer.setInterval(1000)
+        self._restart_timer.timeout.connect(self._on_restart_tick)
+
+        self.setWindowTitle(f"Cập nhật — CNT Tilt v{engine.APP_VERSION_STR}")
+        self.resize(590, 380)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(18, 16, 18, 16)
         lay.setSpacing(10)
 
-        # Header Version Banner
         top = QFrame()
         top.setObjectName("PanelCard")
         tl = QHBoxLayout(top)
@@ -875,6 +976,7 @@ class UpdateDialog(QDialog):
         t_main = QLabel(f"CNT Tilt  (v{engine.APP_VERSION_STR})")
         t_main.setStyleSheet("color: #f8fafc; font-weight: 800; font-size: 14px; border: none; background: transparent;")
         self.lbl_state = QLabel("Bấm [Kiểm tra] để tìm phiên bản mới nhất.")
+        self.lbl_state.setWordWrap(True)
         self.lbl_state.setStyleSheet("color: #94a3b8; font-size: 11.5px; border: none; background: transparent;")
         vc.addWidget(t_main)
         vc.addWidget(self.lbl_state)
@@ -886,7 +988,21 @@ class UpdateDialog(QDialog):
         tl.addWidget(self.btn_recheck)
         lay.addWidget(top)
 
-        # Release Notes / Changelog Box
+        self.restart_banner = QFrame()
+        self.restart_banner.setVisible(False)
+        self.restart_banner.setStyleSheet(
+            "QFrame { background-color: rgba(16, 185, 129, 0.14); border: 1.5px solid #22c55e; border-radius: 8px; }"
+        )
+        rbl = QVBoxLayout(self.restart_banner)
+        rbl.setContentsMargins(12, 9, 12, 9)
+        self.lbl_restart_notice = QLabel(
+            "✓ Đã tải xong 100%! Bắt buộc khởi động lại để hoàn tất cập nhật (cài ngầm, không bật cửa sổ CMD)."
+        )
+        self.lbl_restart_notice.setWordWrap(True)
+        self.lbl_restart_notice.setStyleSheet("color: #86efac; font-weight: 800; font-size: 12px; border: none; background: transparent;")
+        rbl.addWidget(self.lbl_restart_notice)
+        lay.addWidget(self.restart_banner)
+
         lbl_notes = QLabel("NỘI DUNG BẢN CẬP NHẬT:")
         lbl_notes.setObjectName("SectionTitle")
         lay.addWidget(lbl_notes)
@@ -895,20 +1011,15 @@ class UpdateDialog(QDialog):
         self.txt_notes.setObjectName("LogBox")
         self.txt_notes.setReadOnly(True)
         self.txt_notes.setPlainText(
-            "• Dữ liệu dự án, preset, lịch sử và Model AI offline (GeoCalib + YuNet) "
-            "được giữ nguyên 100% sau khi cập nhật.\n"
-            "• Khi có bản mới, bạn chỉ cần bấm [Cập nhật & Khởi động lại] — phần mềm tự tải và thay thế gọn trong 1 chạm."
+            "• Dữ liệu dự án, lịch sử và Model AI offline (GeoCalib + YuNet) được giữ nguyên 100%.\n"
+            "• Khi tải đủ 100%, phần mềm sẽ bắt buộc khởi động lại và tự cài đặt ngầm (không hiện CMD)."
         )
         lay.addWidget(self.txt_notes, 1)
 
-        # Progress bar
         self.pbar = QProgressBar()
         self.pbar.setVisible(False)
         lay.addWidget(self.pbar)
 
-
-
-        # Footer Buttons
         foot = QHBoxLayout()
         self.btn_open_web = QPushButton("Mở trang phát hành")
         self.btn_open_web.setVisible(False)
@@ -921,18 +1032,18 @@ class UpdateDialog(QDialog):
         self.btn_cancel_dl.setVisible(False)
         self.btn_cancel_dl.clicked.connect(lambda: self._dl_thread.cancel() if self._dl_thread else None)
 
-        self.btn_apply = QPushButton(" Cập nhật & Khởi động lại")
+        self.btn_apply = QPushButton(" Cập nhật ngay")
         self.btn_apply.setObjectName("ExportHeroBtn")
         self.btn_apply.setIcon(make_icon("update", "#0b0e14", 15))
         self.btn_apply.setEnabled(False)
-        self.btn_apply.clicked.connect(self._start_update_download)
+        self.btn_apply.clicked.connect(self._on_apply_or_restart_clicked)
 
-        btn_close = QPushButton("Đóng")
-        btn_close.clicked.connect(self.accept)
+        self.btn_close = QPushButton("Đóng")
+        self.btn_close.clicked.connect(self.accept)
 
         foot.addWidget(self.btn_cancel_dl)
         foot.addWidget(self.btn_apply)
-        foot.addWidget(btn_close)
+        foot.addWidget(self.btn_close)
         lay.addLayout(foot)
 
         if initial_info is not None:
@@ -940,11 +1051,23 @@ class UpdateDialog(QDialog):
         elif self.main_win.get_update_url().strip():
             self._run_check()
 
+    def reject(self):
+        if self._must_restart:
+            return
+        super().reject()
+
+    def closeEvent(self, event):
+        if self._must_restart and not self._restart_triggered:
+            event.ignore()
+            return
+        super().closeEvent(event)
+
     def _run_check(self):
+        if self._must_restart:
+            return
         url = self.main_win.get_update_url().strip()
         if not url:
-            self.lbl_state.setText("Chưa có link nguồn cập nhật — hãy dán link GitHub Releases hoặc version.json.")
-            self.lbl_state.setStyleSheet("color: #fbbf24; font-size: 11.5px; font-weight: 700; border: none; background: transparent;")
+            self.lbl_state.setText("Chưa có link nguồn cập nhật.")
             return
         if self._chk_thread and self._chk_thread.isRunning():
             return
@@ -977,7 +1100,7 @@ class UpdateDialog(QDialog):
         if info.get("has_update"):
             sz_mb = float(info.get("asset_size") or 0) / (1024.0 * 1024.0)
             sz_txt = f" (~{sz_mb:.1f} MB)" if sz_mb >= 1.0 else ""
-            self.lbl_state.setText(f"● Có bản mới v{latest}{sz_txt} — sẵn sàng cập nhật 1 chạm!")
+            self.lbl_state.setText(f"● Có bản mới v{latest}{sz_txt} — sẵn sàng cập nhật ngay!")
             self.lbl_state.setStyleSheet("color: #4ade80; font-size: 12px; font-weight: 800; border: none; background: transparent;")
             self.btn_apply.setEnabled(bool(info.get("download_url")))
             self.btn_apply.setText(f" Cập nhật lên v{latest}")
@@ -996,6 +1119,12 @@ class UpdateDialog(QDialog):
             except Exception:
                 pass
 
+    def _on_apply_or_restart_clicked(self):
+        if self._must_restart:
+            self._execute_mandatory_restart()
+        else:
+            self._start_update_download()
+
     def _start_update_download(self):
         if not self._info or not self._info.get("download_url"):
             return
@@ -1007,7 +1136,6 @@ class UpdateDialog(QDialog):
         if getattr(sys, "frozen", False) and is_exe_asset:
             dest_dir = os.path.dirname(os.path.abspath(sys.executable))
             dest_path = os.path.join(dest_dir, os.path.basename(sys.executable) + ".new")
-            # If installed in read-only folder like Program Files, fall back to AppData
             try:
                 os.makedirs(dest_dir, exist_ok=True)
                 test_f = os.path.join(dest_dir, ".cnt_write_test")
@@ -1025,6 +1153,7 @@ class UpdateDialog(QDialog):
         self.pbar.setValue(0)
         self.btn_apply.setEnabled(False)
         self.btn_recheck.setEnabled(False)
+        self.btn_close.setEnabled(False)
         self.btn_cancel_dl.setVisible(True)
 
         self._dl_thread = _UpdateDownloadThread(
@@ -1036,7 +1165,8 @@ class UpdateDialog(QDialog):
 
     def _on_dl_prog(self, done_b: int, tot_b: int, speed_mbs: float):
         if tot_b > 0:
-            self.pbar.setValue(int(done_b * 100 / tot_b))
+            pct = min(99, int(done_b * 100 / tot_b))
+            self.pbar.setValue(pct)
             self.pbar.setFormat(
                 f"Đang tải: {done_b/(1024*1024):.1f} / {tot_b/(1024*1024):.1f} MB  ({speed_mbs:.1f} MB/s)  %p%"
             )
@@ -1044,35 +1174,96 @@ class UpdateDialog(QDialog):
             self.pbar.setFormat(f"Đang tải: {done_b/(1024*1024):.1f} MB ({speed_mbs:.1f} MB/s)")
 
     def _on_dl_done(self, ok: bool, path_or_err: str):
-        self.pbar.setVisible(False)
         self.btn_cancel_dl.setVisible(False)
-        self.btn_recheck.setEnabled(True)
         if not ok:
+            self.pbar.setVisible(False)
+            self.btn_recheck.setEnabled(True)
+            self.btn_close.setEnabled(True)
             self.lbl_state.setText("⚠ " + path_or_err)
             self.lbl_state.setStyleSheet("color: #f87171; font-size: 11.5px; font-weight: 700; border: none; background: transparent;")
             self.btn_apply.setEnabled(True)
             return
 
-        if getattr(sys, "frozen", False) and path_or_err.lower().endswith(".new") or (getattr(sys, "frozen", False) and path_or_err.lower().endswith(".exe")):
-            self.main_win._save_settings_now()
-            self.main_win._save_session_now()
-            ok_swap, msg_swap = engine.launch_windows_exe_self_update(path_or_err)
-            if ok_swap:
-                self.lbl_state.setText("✓ Đang tự thay thế bản mới và khởi động lại...")
-                QTimer.singleShot(300, QApplication.instance().quit)
-                return
-            QMessageBox.warning(self, "Không thể tự thay file", msg_swap)
-            open_folder_in_explorer(os.path.dirname(path_or_err))
+        if getattr(sys, "frozen", False) and (path_or_err.lower().endswith(".new") or path_or_err.lower().endswith(".exe")):
+            latest = str((self._info or {}).get("latest_version") or "")
+            self._must_restart = True
+            self._pending_exe_path = path_or_err
+            self._restart_countdown = 3
+
+            self.pbar.setVisible(True)
+            self.pbar.setValue(100)
+            self.pbar.setFormat("✓ Đã tải xong 100% — Bắt buộc khởi động lại!")
+            self.pbar.setStyleSheet("QProgressBar::chunk { background-color: #22c55e; border-radius: 4px; }")
+            self.restart_banner.setVisible(True)
+            self.lbl_restart_notice.setText(
+                f"✓ Đã tải xong 100% bản v{latest}! Bắt buộc khởi động lại để hoàn tất cập nhật (cài ngầm, không bật cửa sổ CMD)."
+            )
+            self.lbl_state.setText(f"✓ Tải xong 100% bản v{latest} — Bắt buộc khởi động lại!")
+            self.lbl_state.setStyleSheet("color: #4ade80; font-size: 12px; font-weight: 800; border: none; background: transparent;")
+            self.btn_recheck.setEnabled(False)
+            self.btn_close.setVisible(False)
+            self.btn_open_web.setVisible(False)
+            self.btn_apply.setEnabled(True)
+            self.btn_apply.setText(f" Khởi động lại ngay ({self._restart_countdown}s)")
+            self.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
+            self.show()
+            self._restart_timer.start()
         else:
+            self.pbar.setVisible(False)
+            self.btn_recheck.setEnabled(True)
+            self.btn_close.setEnabled(True)
             QMessageBox.information(
                 self,
                 "Đã tải xong bản cập nhật",
                 f"Đã tải bản mới về:\n{path_or_err}\n\n"
-                "(Khi chạy từ bản đóng gói CNT Tilt.exe, phần mềm sẽ tự thay thế và khởi động lại hoàn toàn tự động!)",
+                "(Khi chạy từ bản đóng gói CNT Tilt.exe, phần mềm sẽ bắt buộc khởi động lại và tự cập nhật ngầm 0% CMD!)",
             )
             open_folder_in_explorer(os.path.dirname(path_or_err))
             self.accept()
 
+    def _on_restart_tick(self):
+        if self._restart_triggered:
+            self._restart_timer.stop()
+            return
+        self._restart_countdown -= 1
+        if self._restart_countdown <= 0:
+            self._restart_timer.stop()
+            self._execute_mandatory_restart()
+        else:
+            self.btn_apply.setText(f" Khởi động lại ngay ({self._restart_countdown}s)")
+
+    def _execute_mandatory_restart(self):
+        if self._restart_triggered:
+            return
+        self._restart_triggered = True
+        self._restart_timer.stop()
+        self.btn_apply.setEnabled(False)
+        self.btn_apply.setText(" Đang khởi động lại...")
+
+        if self.main_win is not None:
+            self.main_win._save_settings_now()
+            self.main_win._save_session_now()
+
+        target_ver = str((self._info or {}).get("latest_version") or "")
+        ok_swap, msg_swap = engine.launch_windows_exe_self_update(self._pending_exe_path, target_version=target_ver)
+        if not ok_swap:
+            self._restart_triggered = False
+            self._must_restart = False
+            self.btn_close.setVisible(True)
+            self.btn_close.setEnabled(True)
+            self.btn_apply.setEnabled(True)
+            self.btn_apply.setText(" Thử khởi động lại")
+            QMessageBox.warning(self, "Không thể tự thay file", msg_swap)
+            open_folder_in_explorer(os.path.dirname(self._pending_exe_path))
+            return
+
+        self.lbl_state.setText("✓ Đang đóng bản cũ và mở bản mới (không hiện CMD)...")
+        QApplication.processEvents()
+        self._must_restart = False
+        self.accept()
+        if self.main_win is not None:
+            QTimer.singleShot(80, self.main_win.close)
+        QTimer.singleShot(380, lambda: os._exit(0))
 
 class LogoPreviewWidget(QWidget):
     def __init__(self, sample_pm: Optional[QPixmap] = None, parent=None):
@@ -1189,13 +1380,15 @@ class LogoPreviewWidget(QWidget):
 # ---------------------------------------------------------------------------
 
 class ExportSettingsDialog(QDialog):
+    """Streamlined Studio Export Dialog (v8.3) — Prioritizes Original Quality + Collapsible Advanced."""
+
     def __init__(
         self,
         main_win: "MainWindow",
         default_dir: str,
         selected_count: int,
         total_count: int,
-        default_scope: str = "selected",  # "selected", "all", or "locked_project"
+        default_scope: str = "selected",
         project_title: str = "",
         sample_pm: Optional[QPixmap] = None,
         parent=None,
@@ -1208,36 +1401,42 @@ class ExportSettingsDialog(QDialog):
         self.result_config: Optional[Dict[str, Any]] = None
 
         self.setWindowTitle(f"Xuất ảnh — {project_title or 'CNT Tilt'}")
-        self.resize(780, 560)
+        self.resize(740, 505)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(18, 16, 18, 16)
+        root.setContentsMargins(18, 16, 18, 15)
         root.setSpacing(12)
 
         cols = QHBoxLayout()
         cols.setSpacing(14)
 
-        # ============== LEFT COLUMN: Scope, Output Folder, Quality & GPU ==============
+        # ============== LEFT COLUMN: Scope, Folder, Simple Quality Preset + Collapsible Advanced ==============
         left_col = QVBoxLayout()
         left_col.setSpacing(10)
 
-        # Scope Card
+        # 1. Scope Card (Clean 2-column horizontal pills!)
         if default_scope != "locked_project":
             card_sc = QFrame()
             card_sc.setObjectName("PanelCard")
             scl = QVBoxLayout(card_sc)
-            scl.setContentsMargins(10, 9, 10, 9)
-            scl.setSpacing(6)
+            scl.setContentsMargins(11, 10, 11, 10)
+            scl.setSpacing(7)
             l_sc = QLabel("PHẠM VI XUẤT")
             l_sc.setObjectName("SectionTitle")
             scl.addWidget(l_sc)
 
-            self.btn_scope_sel = QPushButton(f"✓  Xuất {selected_count} ảnh đang chọn")
-            self.btn_scope_sel.setProperty("choiceCard", True)
+            sc_row = QHBoxLayout()
+            sc_row.setSpacing(6)
+            self.btn_scope_sel = QPushButton(f"Đang chọn ({selected_count})")
+            self.btn_scope_sel.setProperty("sensBtn", True)
             self.btn_scope_sel.setCheckable(True)
-            self.btn_scope_all = QPushButton(f"    Xuất toàn bộ dự án ({total_count} ảnh)")
-            self.btn_scope_all.setProperty("choiceCard", True)
+            self.btn_scope_sel.setFixedHeight(34)
+
+            self.btn_scope_all = QPushButton(f"Toàn bộ ({total_count} ảnh)")
+            self.btn_scope_all.setProperty("sensBtn", True)
             self.btn_scope_all.setCheckable(True)
+            self.btn_scope_all.setFixedHeight(34)
+
             self.scope_grp = QButtonGroup(self)
             self.scope_grp.addButton(self.btn_scope_sel)
             self.scope_grp.addButton(self.btn_scope_all)
@@ -1248,27 +1447,31 @@ class ExportSettingsDialog(QDialog):
                 self.btn_scope_sel.setChecked(True)
             self.btn_scope_sel.toggled.connect(self._refresh_scope_ui)
             self.btn_scope_all.toggled.connect(self._refresh_scope_ui)
-            scl.addWidget(self.btn_scope_sel)
-            scl.addWidget(self.btn_scope_all)
+            sc_row.addWidget(self.btn_scope_sel, 1)
+            sc_row.addWidget(self.btn_scope_all, 1)
+            scl.addLayout(sc_row)
             left_col.addWidget(card_sc)
         else:
             self.btn_scope_sel = None
             self.btn_scope_all = None
 
-        # Destination Folder Card
+        # 2. Output Folder Card
         card_dir = QFrame()
         card_dir.setObjectName("PanelCard")
         cd = QVBoxLayout(card_dir)
-        cd.setContentsMargins(10, 9, 10, 9)
-        cd.setSpacing(5)
+        cd.setContentsMargins(11, 10, 11, 10)
+        cd.setSpacing(6)
         l_dir = QLabel("THƯ MỤC LƯU ẢNH")
         l_dir.setObjectName("SectionTitle")
         cd.addWidget(l_dir)
 
         row_d = QHBoxLayout()
+        row_d.setSpacing(6)
         self.txt_out_dir = QLineEdit(default_dir)
-        self.txt_out_dir.setPlaceholderText("Chọn thư mục xuất ảnh...")
+        self.txt_out_dir.setFixedHeight(30)
+        self.txt_out_dir.setPlaceholderText("Chọn thư mục lưu ảnh sau khi xuất...")
         btn_browse = QPushButton(" Chọn...")
+        btn_browse.setFixedHeight(30)
         btn_browse.setIcon(make_icon("folder_open", "#7dd3fc", 14))
         btn_browse.clicked.connect(self._browse_out_dir)
         row_d.addWidget(self.txt_out_dir, 1)
@@ -1276,102 +1479,143 @@ class ExportSettingsDialog(QDialog):
         cd.addLayout(row_d)
         left_col.addWidget(card_dir)
 
-        # Quality, File Size & GPU Card
+        # 3. Clean Quality Card (Default = Keep Original Quality!)
         card_q = QFrame()
         card_q.setObjectName("PanelCard")
         cq = QVBoxLayout(card_q)
-        cq.setContentsMargins(10, 9, 10, 9)
-        cq.setSpacing(6)
-        l_q = QLabel("CHẤT LƯỢNG, DUNG LƯỢNG & GPU")
+        cq.setContentsMargins(11, 10, 11, 10)
+        cq.setSpacing(7)
+        l_q = QLabel("CHẤT LƯỢNG ẢNH XUẤT")
         l_q.setObjectName("SectionTitle")
         cq.addWidget(l_q)
 
-        cq.addWidget(QLabel("Chế độ nén JPG (tránh phình dung lượng):"))
+        self.btn_q_orig = QPushButton("✓  Giữ nguyên chất lượng ban đầu (Khuyên dùng)\n     Khớp đúng dung lượng & màu gốc · Ảnh 0° copy thẳng 100%")
+        self.btn_q_orig.setProperty("choiceCard", True)
+        self.btn_q_orig.setCheckable(True)
+        self.btn_q_orig.setChecked(True)
+
+        self.btn_q_studio = QPushButton("    Siêu nét tối đa Studio (Q=98 · 4:4:4)\n     Bù vi nét nhẹ sau khi xoay · Dung lượng lớn hơn gốc")
+        self.btn_q_studio.setProperty("choiceCard", True)
+        self.btn_q_studio.setCheckable(True)
+
+        self.q_preset_grp = QButtonGroup(self)
+        self.q_preset_grp.addButton(self.btn_q_orig)
+        self.q_preset_grp.addButton(self.btn_q_studio)
+        self.btn_q_orig.clicked.connect(lambda: self._apply_quality_preset("original"))
+        self.btn_q_studio.clicked.connect(lambda: self._apply_quality_preset("studio"))
+        cq.addWidget(self.btn_q_orig)
+        cq.addWidget(self.btn_q_studio)
+
+        # Collapsible Advanced Drawer (Hidden by default so dialog stays clean & effortless!)
+        self.btn_adv_toggle = QPushButton("▸  Tùy chọn nâng cao (Định dạng · Nén JPG · GPU)")
+        self.btn_adv_toggle.setCheckable(True)
+        self.btn_adv_toggle.setStyleSheet(
+            "QPushButton { background: transparent; border: none; color: #94a3b8; text-align: left; "
+            "padding: 4px 2px; font-size: 11px; font-weight: 700; }"
+            "QPushButton:hover { color: #38bdf8; }"
+        )
+        self.btn_adv_toggle.toggled.connect(self._on_adv_toggled)
+        cq.addWidget(self.btn_adv_toggle)
+
+        self.adv_box = QWidget()
+        self.adv_box.setVisible(False)
+        adv_l = QVBoxLayout(self.adv_box)
+        adv_l.setContentsMargins(2, 4, 2, 2)
+        adv_l.setSpacing(6)
+
+        row_jpg = QHBoxLayout()
+        row_jpg.setSpacing(6)
+        row_jpg.addWidget(QLabel("Nén JPG:"))
         self.cmb_jpg_mode = NoWheelComboBox()
-        self.cmb_jpg_mode.addItem("Khớp gốc + giữ nét (~1.1x MB gốc) ★", "smart_match")
-        self.cmb_jpg_mode.addItem("Bằng đúng dung lượng gốc (~1.0x MB)", "exact_match")
-        self.cmb_jpg_mode.addItem("Nét cao cân bằng (Q=94, 4:2:2)", "high_94")
-        self.cmb_jpg_mode.addItem("Siêu nét (Q=98, 4:4:4 ~3.5x MB)", "ultra_98")
-        self.cmb_jpg_mode.addItem("Tối đa không nén (Q=100 ~6x MB)", "max_100")
-        cq.addWidget(self.cmb_jpg_mode)
+        self.cmb_jpg_mode.addItem("Khớp gốc + giữ nét (~1.1x MB) ★", "smart_match")
+        self.cmb_jpg_mode.addItem("Bằng đúng MB gốc (~1.0x MB)", "exact_match")
+        self.cmb_jpg_mode.addItem("Nét cao cân bằng (Q=94)", "high_94")
+        self.cmb_jpg_mode.addItem("Siêu nét (Q=98, 4:4:4)", "ultra_98")
+        self.cmb_jpg_mode.addItem("Không nén (Q=100)", "max_100")
+        row_jpg.addWidget(self.cmb_jpg_mode, 1)
+        adv_l.addLayout(row_jpg)
 
         row_fmt = QHBoxLayout()
+        row_fmt.setSpacing(6)
         row_fmt.addWidget(QLabel("Định dạng:"))
         self.cmb_out_format = NoWheelComboBox()
         self.cmb_out_format.addItem("Như file gốc (JPG)", "same")
-        self.cmb_out_format.addItem("PNG Lossless 100%", "png")
-        self.cmb_out_format.addItem("TIFF Lossless 100%", "tiff")
+        self.cmb_out_format.addItem("PNG Lossless", "png")
+        self.cmb_out_format.addItem("TIFF Lossless", "tiff")
         row_fmt.addWidget(self.cmb_out_format, 1)
-        cq.addLayout(row_fmt)
+        adv_l.addLayout(row_fmt)
 
         row_hw = QHBoxLayout()
+        row_hw.setSpacing(6)
         row_hw.addWidget(QLabel("Xử lý:"))
         self.cmb_hw_backend = NoWheelComboBox()
         self.cmb_hw_backend.addItem("Tự động (Ưu tiên GPU)", "auto")
-        self.cmb_hw_backend.addItem("GPU (OpenCL UMat)", "gpu_opencl")
+        self.cmb_hw_backend.addItem("GPU (OpenCL)", "gpu_opencl")
         self.cmb_hw_backend.addItem("CPU đa luồng", "cpu")
         row_hw.addWidget(self.cmb_hw_backend, 1)
 
-        row_hw.addSpacing(6)
         row_hw.addWidget(QLabel("Luồng:"))
         self.spin_threads = NoWheelSpinBox()
         self.spin_threads.setRange(1, 16)
         self.spin_threads.setValue(4)
+        self.spin_threads.setFixedWidth(48)
+        self.spin_threads.setAlignment(Qt.AlignmentFlag.AlignCenter)
         row_hw.addWidget(self.spin_threads)
-        cq.addLayout(row_hw)
+        adv_l.addLayout(row_hw)
 
         self.tgl_keep_meta = ToggleRow("Giữ nguyên ICC + EXIF + DPI gốc", checked=True, accent="#10b981")
         self.tgl_copy_raw = ToggleRow("Copy thẳng gốc nếu 0° (0% nén)", checked=True, accent="#10b981")
-        self.tgl_preserve_sharp = ToggleRow("Bù vi nét nhẹ (Tắt = 100% nguyên màu)", checked=False, accent="#38bdf8")
-        cq.addWidget(self.tgl_keep_meta)
-        cq.addWidget(self.tgl_copy_raw)
-        cq.addWidget(self.tgl_preserve_sharp)
+        self.tgl_preserve_sharp = ToggleRow("Bù vi nét nhẹ sau khi xoay", checked=False, accent="#38bdf8")
+        adv_l.addWidget(self.tgl_keep_meta)
+        adv_l.addWidget(self.tgl_copy_raw)
+        adv_l.addWidget(self.tgl_preserve_sharp)
 
+        cq.addWidget(self.adv_box)
+        cq.addStretch()
         left_col.addWidget(card_q, 1)
-        cols.addLayout(left_col, 1)
+        cols.addLayout(left_col, 11)
 
-        # ============== RIGHT COLUMN: Logo Watermark + Live Placement Preview ==============
+        # ============== RIGHT COLUMN: Logo Watermark + Live Preview ==============
         right_col = QVBoxLayout()
         right_col.setSpacing(10)
 
         card_wm = QFrame()
         card_wm.setObjectName("PanelCard")
         cw = QVBoxLayout(card_wm)
-        cw.setContentsMargins(10, 9, 10, 9)
+        cw.setContentsMargins(11, 10, 11, 10)
         cw.setSpacing(7)
 
-        hdr_w = QHBoxLayout()
         l_w = QLabel("THÊM LOGO (WATERMARK PNG)")
         l_w.setObjectName("SectionTitle")
-        hdr_w.addWidget(l_w)
-        cw.addLayout(hdr_w)
+        cw.addWidget(l_w)
 
         self.tgl_wm_enabled = ToggleRow("Đóng dấu Logo khi xuất ảnh", checked=False, accent="#38bdf8")
         self.tgl_wm_enabled.toggled.connect(self._on_wm_changed)
         cw.addWidget(self.tgl_wm_enabled)
 
         row_logo = QHBoxLayout()
+        row_logo.setSpacing(6)
         self.txt_logo_path = QLineEdit()
+        self.txt_logo_path.setFixedHeight(29)
         self.txt_logo_path.setPlaceholderText("Chọn file Logo PNG nền trong suốt...")
         self.txt_logo_path.setReadOnly(True)
         btn_logo = QPushButton(" Chọn Logo")
+        btn_logo.setFixedHeight(29)
         btn_logo.setIcon(make_icon("stamp", "#38bdf8", 14))
         btn_logo.clicked.connect(self._browse_logo)
         row_logo.addWidget(self.txt_logo_path, 1)
         row_logo.addWidget(btn_logo)
         cw.addLayout(row_logo)
 
-        # Live Placement Preview
         self.logo_preview = LogoPreviewWidget(sample_pm=sample_pm)
         cw.addWidget(self.logo_preview)
 
-        # 6-Position Grid
         lbl_pos = QLabel("Vị trí đặt Logo:")
         lbl_pos.setStyleSheet("color: #94a3b8; font-size: 11px; font-weight: 700;")
         cw.addWidget(lbl_pos)
 
         pos_grid = QGridLayout()
-        pos_grid.setSpacing(4)
+        pos_grid.setSpacing(5)
         self.pos_group = QButtonGroup(self)
         self.pos_buttons: Dict[str, QPushButton] = {}
         pos_specs = [
@@ -1393,7 +1637,6 @@ class ExportSettingsDialog(QDialog):
         self.pos_buttons["bottom_right"].setChecked(True)
         cw.addLayout(pos_grid)
 
-        # Size, Opacity, Margin controls
         row_wm_p = QHBoxLayout()
         row_wm_p.setSpacing(6)
         row_wm_p.addWidget(QLabel("Cỡ:"))
@@ -1401,7 +1644,9 @@ class ExportSettingsDialog(QDialog):
         self.spin_wm_size.setRange(4, 45)
         self.spin_wm_size.setValue(14)
         self.spin_wm_size.setSuffix("%")
-        self.spin_wm_size.setToolTip("Tỷ lệ theo cạnh ngắn của ảnh (đồng đều giữa ảnh đứng & ảnh ngang)")
+        self.spin_wm_size.setFixedWidth(58)
+        self.spin_wm_size.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.spin_wm_size.setToolTip("Tỷ lệ Logo theo cạnh ngắn của ảnh")
         self.spin_wm_size.valueChanged.connect(self._on_wm_changed)
         row_wm_p.addWidget(self.spin_wm_size)
 
@@ -1410,6 +1655,8 @@ class ExportSettingsDialog(QDialog):
         self.spin_wm_opacity.setRange(10, 100)
         self.spin_wm_opacity.setValue(85)
         self.spin_wm_opacity.setSuffix("%")
+        self.spin_wm_opacity.setFixedWidth(58)
+        self.spin_wm_opacity.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.spin_wm_opacity.valueChanged.connect(self._on_wm_changed)
         row_wm_p.addWidget(self.spin_wm_opacity)
 
@@ -1420,26 +1667,31 @@ class ExportSettingsDialog(QDialog):
         self.spin_wm_margin.setSingleStep(0.5)
         self.spin_wm_margin.setValue(3.0)
         self.spin_wm_margin.setSuffix("%")
-        self.spin_wm_margin.setFixedWidth(56)
+        self.spin_wm_margin.setFixedWidth(58)
+        self.spin_wm_margin.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.spin_wm_margin.valueChanged.connect(self._on_wm_changed)
         row_wm_p.addWidget(self.spin_wm_margin)
+        row_wm_p.addStretch()
         cw.addLayout(row_wm_p)
 
         right_col.addWidget(card_wm, 1)
-        cols.addLayout(right_col, 1)
+        cols.addLayout(right_col, 10)
         root.addLayout(cols, 1)
 
         # ============== FOOTER BUTTONS ==============
         foot = QHBoxLayout()
         hw_txt = main_win.hw_profile.summary_short if main_win.hw_profile else "Đang quét phần cứng..."
-        lbl_hw = QLabel(f"Phần cứng: {hw_txt}")
+        lbl_hw = QLabel(f"Tăng tốc: {hw_txt}")
         lbl_hw.setStyleSheet("color: #64748b; font-size: 11px;")
         foot.addWidget(lbl_hw)
         foot.addStretch()
 
         btn_cancel = QPushButton("Hủy")
+        btn_cancel.setFixedHeight(34)
         btn_cancel.clicked.connect(self.reject)
-        self.btn_start_export = QPushButton(" Bắt đầu xuất ảnh")
+
+        self.btn_start_export = QPushButton(" Xuất ngay")
+        self.btn_start_export.setFixedHeight(34)
         self.btn_start_export.setObjectName("ExportHeroBtn")
         self.btn_start_export.setIcon(make_icon("export", "#0b0e14", 15))
         self.btn_start_export.clicked.connect(self._on_confirm)
@@ -1452,8 +1704,35 @@ class ExportSettingsDialog(QDialog):
         self._refresh_scope_ui()
         self._on_wm_changed()
 
+    def _on_adv_toggled(self, checked: bool):
+        self.adv_box.setVisible(checked)
+        self.btn_adv_toggle.setText(
+            ("▾  " if checked else "▸  ") + "Tùy chọn nâng cao (Định dạng · Nén JPG · GPU)"
+        )
+
+    def _apply_quality_preset(self, preset: str):
+        is_orig = (preset == "original")
+        self.btn_q_orig.setChecked(is_orig)
+        self.btn_q_studio.setChecked(not is_orig)
+        self.btn_q_orig.setText(
+            ("✓  " if is_orig else "    ") + "Giữ nguyên chất lượng ban đầu (Khuyên dùng)\n     Khớp đúng dung lượng & màu gốc · Ảnh 0° copy thẳng 100%"
+        )
+        self.btn_q_studio.setText(
+            ("✓  " if not is_orig else "    ") + "Siêu nét tối đa Studio (Q=98 · 4:4:4)\n     Bù vi nét nhẹ sau khi xoay · Dung lượng lớn hơn gốc"
+        )
+        idx_j = self.cmb_jpg_mode.findData("smart_match" if is_orig else "ultra_98")
+        if idx_j >= 0:
+            self.cmb_jpg_mode.setCurrentIndex(idx_j)
+        idx_f = self.cmb_out_format.findData("same")
+        if idx_f >= 0:
+            self.cmb_out_format.setCurrentIndex(idx_f)
+        self.tgl_keep_meta.setChecked(True)
+        self.tgl_copy_raw.setChecked(True)
+        self.tgl_preserve_sharp.setChecked(not is_orig)
+
     def _load_defaults_from_settings(self):
         s = self.main_win.history_mgr.load_settings()
+        jpg_m = str(s.get("jpg_mode", "smart_match"))
         for cmb, key, default in [
             (self.cmb_jpg_mode, "jpg_mode", "smart_match"),
             (self.cmb_out_format, "output_format", "same"),
@@ -1469,7 +1748,16 @@ class ExportSettingsDialog(QDialog):
         self.tgl_copy_raw.setChecked(bool(s.get("copy_raw", True)))
         self.tgl_preserve_sharp.setChecked(bool(s.get("preserve_sharpness", False)))
 
-        # Watermark remembered settings
+        is_studio = (jpg_m in ("ultra_98", "max_100"))
+        self.btn_q_orig.setChecked(not is_studio)
+        self.btn_q_studio.setChecked(is_studio)
+        self.btn_q_orig.setText(
+            ("✓  " if not is_studio else "    ") + "Giữ nguyên chất lượng ban đầu (Khuyên dùng)\n     Khớp đúng dung lượng & màu gốc · Ảnh 0° copy thẳng 100%"
+        )
+        self.btn_q_studio.setText(
+            ("✓  " if is_studio else "    ") + "Siêu nét tối đa Studio (Q=98 · 4:4:4)\n     Bù vi nét nhẹ sau khi xoay · Dung lượng lớn hơn gốc"
+        )
+
         self.tgl_wm_enabled.setChecked(bool(s.get("wm_enabled", False)))
         lp = str(s.get("wm_logo_path", ""))
         self.txt_logo_path.setText(lp)
@@ -1490,12 +1778,12 @@ class ExportSettingsDialog(QDialog):
     def _refresh_scope_ui(self):
         if self.btn_scope_sel is not None and self.btn_scope_all is not None:
             sel_on = self.btn_scope_sel.isChecked()
-            self.btn_scope_sel.setText(("✓  " if sel_on else "    ") + f"Xuất {self.selected_count} ảnh đang chọn")
-            self.btn_scope_all.setText(("✓  " if not sel_on else "    ") + f"Xuất toàn bộ dự án ({self.total_count} ảnh)")
+            self.btn_scope_sel.setText(("✓ " if sel_on else "") + f"Đang chọn ({self.selected_count})")
+            self.btn_scope_all.setText(("✓ " if not sel_on else "") + f"Toàn bộ ({self.total_count} ảnh)")
             n = self.selected_count if sel_on else self.total_count
         else:
             n = self.total_count
-        self.btn_start_export.setText(f" Bắt đầu xuất ({n} ảnh)")
+        self.btn_start_export.setText(f" Xuất ngay ({n} ảnh)")
 
     def _browse_out_dir(self):
         cur = self.txt_out_dir.text().strip() or os.path.expanduser("~")
@@ -1548,7 +1836,6 @@ class ExportSettingsDialog(QDialog):
             margin_pct=float(self.spin_wm_margin.value()),
         )
 
-        # Persist settings immediately
         s = self.main_win.history_mgr.load_settings()
         s.update({
             "jpg_mode": str(self.cmb_jpg_mode.currentData() or "smart_match"),
@@ -1581,7 +1868,6 @@ class ExportSettingsDialog(QDialog):
             "watermark": wm_cfg,
         }
         self.accept()
-
 
 # ---------------------------------------------------------------------------
 # Visual Filmstrip Delegate (ZERO Stretching — Exact Aspect-Preserving Cover!)
@@ -2677,6 +2963,9 @@ QPushButton#AddProjectTile:hover {{
     border-color: #38bdf8;
     color: #ffffff;
 }}
+QLabel {{
+    background: transparent;
+}}
 QLabel#SectionTitle {{
     color: #8b95a5;
     font-family: "Segoe UI Variable Display", "Segoe UI", Arial, sans-serif;
@@ -2940,7 +3229,14 @@ QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{
     padding: 4px 8px;
     min-height: 19px;
     font-size: 11.4px;
-    font-weight: 500;
+    font-weight: 600;
+}}
+QSpinBox::up-button, QSpinBox::down-button,
+QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{
+    width: 0px;
+    height: 0px;
+    border: none;
+    background: transparent;
 }}
 QLineEdit:hover, QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover {{
     border-color: #2d3548;
@@ -3200,7 +3496,7 @@ class MainWindow(QMainWindow):
         evl.setContentsMargins(6, 0, 6, 0)
         evl.setSpacing(4)
 
-        self.btn_overlay = QPushButton(" Lưới & Vạch")
+        self.btn_overlay = QPushButton(" Lưới && Vạch")
         self.btn_overlay.setIcon(make_icon("grid", "#cbd5e1", 14))
         self.btn_overlay.setCheckable(True)
         self.btn_overlay.setChecked(True)
@@ -3441,26 +3737,28 @@ class MainWindow(QMainWindow):
         top_f.addWidget(self.lbl_sel_pill)
         fl.addLayout(top_f)
 
-        f_row = QHBoxLayout()
-        f_row.setSpacing(3)
+        f_grid = QGridLayout()
+        f_grid.setContentsMargins(0, 0, 0, 0)
+        f_grid.setSpacing(4)
         self.btn_f_all = QPushButton("Tất cả")
         self.btn_f_ok = QPushButton("Đã cân")
         self.btn_f_skip = QPushButton("Gốc 0°")
-        self.btn_f_warn = QPushButton("⚠")
+        self.btn_f_warn = QPushButton("⚠ Cảnh báo")
         self.filter_group = QButtonGroup(self)
-        for btn, key in [
+        for idx_f, (btn, key) in enumerate([
             (self.btn_f_all, "all"),
             (self.btn_f_ok, "straightened"),
             (self.btn_f_skip, "skipped"),
             (self.btn_f_warn, "warning"),
-        ]:
+        ]):
             btn.setCheckable(True)
-            btn.setStyleSheet("padding: 3px 4px; font-size: 10px; border-radius: 5px;")
+            btn.setProperty("sensBtn", True)
+            btn.setStyleSheet("padding: 3px 5px; font-size: 10.2px; border-radius: 6px;")
             self.filter_group.addButton(btn)
             btn.clicked.connect(lambda checked=False, k=key: self._set_filter(k))
-            f_row.addWidget(btn)
+            f_grid.addWidget(btn, idx_f // 2, idx_f % 2)
         self.btn_f_all.setChecked(True)
-        fl.addLayout(f_row)
+        fl.addLayout(f_grid)
 
         self.btn_add_strip = QPushButton()
         self.btn_add_strip.setIcon(make_icon("plus", "#94a3b8", 22))
@@ -3489,18 +3787,13 @@ class MainWindow(QMainWindow):
         # ---- Center Column: Viewport ----
         self.viewport = CompareViewport()
 
-        # ---- Right Column: Streamlined 3-Tab Inspector + Vertical Icon Rail ----
+        # ---- Right Column: Single Ultra-Clean Inspector (3-icon rail removed for maximum space!) ----
         right_shell = QFrame()
         right_shell.setObjectName("InspectorShell")
-        right_shell.setMinimumWidth(340)
-        right_shell.setMaximumWidth(420)
-        rs_lay = QHBoxLayout(right_shell)
-        rs_lay.setContentsMargins(0, 0, 0, 0)
-        rs_lay.setSpacing(0)
-
-        insp_wrap = QWidget()
-        iw_lay = QVBoxLayout(insp_wrap)
-        iw_lay.setContentsMargins(10, 10, 8, 10)
+        right_shell.setMinimumWidth(316)
+        right_shell.setMaximumWidth(390)
+        iw_lay = QVBoxLayout(right_shell)
+        iw_lay.setContentsMargins(10, 10, 10, 10)
         iw_lay.setSpacing(8)
 
         # Always-visible Quick AI Action Strip
@@ -3511,13 +3804,15 @@ class MainWindow(QMainWindow):
         qc.setSpacing(6)
 
         row_qa = QHBoxLayout()
-        row_qa.setSpacing(5)
+        row_qa.setSpacing(6)
         self.btn_auto_selected = QPushButton(" Cân ảnh này (A)")
+        self.btn_auto_selected.setFixedHeight(34)
         self.btn_auto_selected.setIcon(make_icon("sparkle", "#ffffff", 15))
         self.btn_auto_selected.setObjectName("PrimaryBtn")
         self.btn_auto_selected.clicked.connect(self.analyze_selected)
 
         self.btn_auto_all = QPushButton(" Cân toàn bộ (F5)")
+        self.btn_auto_all.setFixedHeight(34)
         self.btn_auto_all.setIcon(make_icon("ai_chip", "#ffffff", 15))
         self.btn_auto_all.setObjectName("BatchHeroBtn")
         self.btn_auto_all.setToolTip("Cân thẳng tự động toàn bộ ảnh trong dự án (Phím F5)")
@@ -3538,48 +3833,9 @@ class MainWindow(QMainWindow):
         qc.addWidget(self.analyze_progress)
         iw_lay.addWidget(quick_card)
 
-        # 3 Clean Inspector Panels:
-        # 0 = Unified AI + Manual + Crop
-        # 1 = Studio Presets
-        # 2 = EXIF Info & Log
-        self.inspector_stack = QStackedWidget()
-        self.inspector_stack.addWidget(self._build_tab_ai_and_manual())
-        self.inspector_stack.addWidget(self._build_tab_presets())
-        self.inspector_stack.addWidget(self._build_tab_info_log())
-        iw_lay.addWidget(self.inspector_stack, 1)
-
-        # Clean 3-Icon Vertical Rail (No clutter — Export lives cleanly on the blue Xuất button!)
-        rail = QFrame()
-        rail.setObjectName("IconRail")
-        rail.setFixedWidth(48)
-        rail_lay = QVBoxLayout(rail)
-        rail_lay.setContentsMargins(5, 10, 5, 10)
-        rail_lay.setSpacing(8)
-
-        self.rail_group = QButtonGroup(self)
         self.rail_buttons: List[QPushButton] = []
-        rail_specs = [
-            ("sliders", "AI Cân Thẳng, Thủ Công & Cắt Khung", "#38bdf8"),
-            ("preset", "Thông Số Preset Studio", "#facc15"),
-            ("info", "Thông Tin Ảnh EXIF & Nhật Ký", "#cbd5e1"),
-        ]
-        for idx, (ic_name, tip, ic_col) in enumerate(rail_specs):
-            rb = QPushButton()
-            rb.setProperty("railBtn", True)
-            rb.setCheckable(True)
-            rb.setFixedSize(36, 36)
-            rb.setIcon(make_icon(ic_name, ic_col, 19))
-            rb.setIconSize(QSize(19, 19))
-            rb.setToolTip(tip)
-            self.rail_group.addButton(rb, idx)
-            self.rail_buttons.append(rb)
-            rb.clicked.connect(lambda checked=False, i=idx: self._select_inspector_tab(i))
-            rail_lay.addWidget(rb, 0, Qt.AlignmentFlag.AlignHCenter)
-        self.rail_buttons[0].setChecked(True)
-        rail_lay.addStretch()
-
-        rs_lay.addWidget(insp_wrap, 1)
-        rs_lay.addWidget(rail)
+        self.inspector_stack = None
+        iw_lay.addWidget(self._build_tab_ai_and_manual(), 1)
 
         self.edit_splitter.addWidget(film_shell)
         self.edit_splitter.addWidget(self.viewport)
@@ -3596,31 +3852,31 @@ class MainWindow(QMainWindow):
         sc.setWidget(widget)
         return sc
 
-    # --- Unified Tab 0: Streamlined AI Preset + Manual Sliders + Collapsible Advanced ---
+    # --- Single Clean Inspector Panel: AI Presets + 2-Speed Mode + Manual + Crop + Gemini AI Pro ---
     def _build_tab_ai_and_manual(self) -> QWidget:
         box = QWidget()
         rl = QVBoxLayout(box)
         rl.setContentsMargins(0, 2, 2, 6)
-        rl.setSpacing(7)
+        rl.setSpacing(8)
 
-        # Card 1: Scene Presets (3 Clean Modes + Compact Options)
+        # Card 1: Scene Presets & Clean 2-Speed Selector (Nhanh / Chuẩn ★)
         card_mode = QFrame()
         card_mode.setObjectName("PanelCard")
         cm = QVBoxLayout(card_mode)
-        cm.setContentsMargins(9, 8, 9, 8)
-        cm.setSpacing(5)
+        cm.setContentsMargins(10, 9, 10, 9)
+        cm.setSpacing(6)
 
         hdr_m = QHBoxLayout()
-        lbl_m = QLabel("PRESET CÂN ẢNH")
+        lbl_m = QLabel("CHẾ ĐỘ CÂN ẢNH")
         lbl_m.setObjectName("SectionTitle")
         self.lbl_active_mode_pill = QLabel("● PHÓNG SỰ CƯỚI")
         self.lbl_active_mode_pill.setStyleSheet(
-            "background-color: #be185d; color: #ffffff; border-radius: 4px; padding: 2px 6px; font-size: 9.5px; font-weight: 800;"
+            "background-color: #be185d; color: #ffffff; border-radius: 4px; padding: 2px 7px; font-size: 9.5px; font-weight: 800;"
         )
         hdr_m.addWidget(lbl_m); hdr_m.addStretch(); hdr_m.addWidget(self.lbl_active_mode_pill)
         cm.addLayout(hdr_m)
 
-        self.btn_mode_wedding = QPushButton("✓  Phóng sự cưới — An toàn, bảo vệ mặt & rèm")
+        self.btn_mode_wedding = QPushButton("✓  Phóng sự cưới — An toàn, bảo vệ mặt && rèm")
         self.btn_mode_wedding.setProperty("choiceCard", True)
         self.btn_mode_wedding.setCheckable(True)
         self.btn_mode_wedding.setChecked(True)
@@ -3647,9 +3903,9 @@ class MainWindow(QMainWindow):
         cm.addWidget(self.btn_mode_event)
         cm.addWidget(self.btn_mode_graduation)
 
-        # Compact inline row: Phong cách nắn + Hao khung tối đa
+        # Row A: Phong cách nắn (An toàn / Triệt để) + Hao khung tối đa
         row_style = QHBoxLayout()
-        row_style.setSpacing(4)
+        row_style.setSpacing(5)
         self.btn_sens_strict = QPushButton("An toàn")
         self.btn_sens_strict.setToolTip("Chỉ tự nắn khi độ tin cậy cao, ít xoay mạnh")
         self.btn_sens_thorough = QPushButton("Triệt để")
@@ -3658,6 +3914,7 @@ class MainWindow(QMainWindow):
         for b in (self.btn_sens_strict, self.btn_sens_thorough):
             b.setProperty("sensBtn", True)
             b.setCheckable(True)
+            b.setFixedHeight(28)
             self.sens_group.addButton(b)
             b.clicked.connect(self._save_settings_now)
             row_style.addWidget(b, 1)
@@ -3665,31 +3922,31 @@ class MainWindow(QMainWindow):
 
         row_style.addSpacing(4)
         lbl_l = QLabel("Hao ≤")
-        lbl_l.setStyleSheet("color: #94a3b8; font-size: 10.5px; font-weight: 700;")
+        lbl_l.setStyleSheet("color: #94a3b8; font-size: 10.8px; font-weight: 700;")
         self.spin_max_loss = NoWheelSpinBox()
         self.spin_max_loss.setRange(3, 25)
         self.spin_max_loss.setValue(7)
         self.spin_max_loss.setSuffix("%")
-        self.spin_max_loss.setFixedWidth(58)
+        self.spin_max_loss.setFixedSize(50, 28)
+        self.spin_max_loss.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.spin_max_loss.setToolTip("Giới hạn hao hụt diện tích khung hình tối đa")
         self.spin_max_loss.valueChanged.connect(self._save_settings_now)
         row_style.addWidget(lbl_l)
         row_style.addWidget(self.spin_max_loss)
         cm.addLayout(row_style)
 
-        # Compact 3-pill AI Engine selector
+        # Row B: Streamlined 2-Button AI Accuracy Switcher (Nhanh | Chuẩn ★)
         eng_row = QHBoxLayout()
-        eng_row.setSpacing(4)
-        self.btn_eng_fast = QPushButton("Quét nhanh")
-        self.btn_eng_fast.setToolTip("CV siêu tốc — cân hàng trăm ảnh cực nhanh")
-        self.btn_eng_balanced = QPushButton("Chuẩn")
-        self.btn_eng_balanced.setToolTip("GeoCalib 384px + EXIF + CV")
-        self.btn_eng_ultra = QPushButton("Siêu kỹ ★")
-        self.btn_eng_ultra.setToolTip("GeoCalib 512px + EXIF + Lật gương Flip-TTA + Vòng 2")
+        eng_row.setSpacing(5)
+        self.btn_eng_balanced = QPushButton("Nhanh")
+        self.btn_eng_balanced.setToolTip("GeoCalib 384px + EXIF + CV — cân tốc độ cao")
+        self.btn_eng_ultra = QPushButton("Chuẩn ★")
+        self.btn_eng_ultra.setToolTip("GeoCalib 512px + EXIF + Lật gương Flip-TTA + Vòng 2 — chính xác nhất")
         self.eng_group = QButtonGroup(self)
-        for b in (self.btn_eng_fast, self.btn_eng_balanced, self.btn_eng_ultra):
+        for b in (self.btn_eng_balanced, self.btn_eng_ultra):
             b.setProperty("sensBtn", True)
             b.setCheckable(True)
+            b.setFixedHeight(28)
             self.eng_group.addButton(b)
             b.clicked.connect(self._save_settings_now)
             eng_row.addWidget(b, 1)
@@ -3705,19 +3962,17 @@ class MainWindow(QMainWindow):
         self.tgl_face_safe.toggled.connect(lambda _: self._render_current_preview(fast_interactive=False))
         rl.addWidget(card_mode)
 
-        # Card 2: Manual Sliders (Always visible without scrolling!)
+        # Card 2: Manual Sliders
         card_man = QFrame()
         card_man.setObjectName("PanelCard")
         cman = QVBoxLayout(card_man)
-        cman.setContentsMargins(9, 8, 9, 8)
-        cman.setSpacing(4)
+        cman.setContentsMargins(10, 9, 10, 9)
+        cman.setSpacing(5)
 
         hdr_man = QHBoxLayout()
         lbl_man = QLabel("CHỈNH TAY CHI TIẾT")
         lbl_man.setObjectName("SectionTitle")
-        lbl_lock = QLabel("Khóa con lăn")
-        lbl_lock.setStyleSheet("color: #64748b; font-size: 10px;")
-        hdr_man.addWidget(lbl_man); hdr_man.addStretch(); hdr_man.addWidget(lbl_lock)
+        hdr_man.addWidget(lbl_man); hdr_man.addStretch()
         cman.addLayout(hdr_man)
 
         self.sld_angle, self.spn_angle = self._make_manual_row(cman, "Xoay nghiêng:", -15.0, 15.0, "°", scale=10)
@@ -3725,7 +3980,7 @@ class MainWindow(QMainWindow):
         self.sld_htilt, self.spn_htilt = self._make_manual_row(cman, "Mặt phẳng (Ngang):", -20.0, 20.0, "", scale=10)
 
         row_reset = QHBoxLayout()
-        row_reset.setSpacing(4)
+        row_reset.setSpacing(5)
         self.btn_reset_zero = QPushButton(" Ảnh gốc (R)")
         self.btn_reset_zero.setIcon(make_icon("reset", "#94a3b8", 13))
         self.btn_reset_zero.clicked.connect(self.reset_selected_to_zero)
@@ -3735,33 +3990,35 @@ class MainWindow(QMainWindow):
         self.btn_undo = QPushButton(" Hoàn tác")
         self.btn_undo.setIcon(make_icon("undo", "#cbd5e1", 13))
         self.btn_undo.clicked.connect(self.undo_edit)
-        row_reset.addWidget(self.btn_reset_zero)
-        row_reset.addWidget(self.btn_restore_ai)
-        row_reset.addWidget(self.btn_undo)
+        row_reset.addWidget(self.btn_reset_zero, 1)
+        row_reset.addWidget(self.btn_restore_ai, 1)
+        row_reset.addWidget(self.btn_undo, 1)
         cman.addLayout(row_reset)
         rl.addWidget(card_man)
 
-        # Card 3: Compact 2-Column Crop Ratio Switcher
+        # Card 3: Crop Ratio Switcher
         card_crop = QFrame()
         card_crop.setObjectName("PanelCard")
         cc = QVBoxLayout(card_crop)
-        cc.setContentsMargins(9, 7, 9, 8)
-        cc.setSpacing(5)
+        cc.setContentsMargins(10, 8, 10, 9)
+        cc.setSpacing(6)
         lbl_c = QLabel("TỶ LỆ KHUNG HÌNH")
         lbl_c.setObjectName("SectionTitle")
         cc.addWidget(lbl_c)
 
         crop_row = QHBoxLayout()
-        crop_row.setSpacing(4)
+        crop_row.setSpacing(5)
         self.btn_crop_aspect = QPushButton("✓ Giữ tỷ lệ 3:2")
         self.btn_crop_aspect.setProperty("sensBtn", True)
         self.btn_crop_aspect.setCheckable(True)
         self.btn_crop_aspect.setChecked(True)
+        self.btn_crop_aspect.setFixedHeight(28)
         self.btn_crop_aspect.setToolTip("Giữ nguyên tỷ lệ gốc 3:2 / 2:3 của máy ảnh")
 
         self.btn_crop_max = QPushButton("Mở tối đa")
         self.btn_crop_max.setProperty("sensBtn", True)
         self.btn_crop_max.setCheckable(True)
+        self.btn_crop_max.setFixedHeight(28)
         self.btn_crop_max.setToolTip("Mở rộng tối đa diện tích khung để ít hao ảnh nhất")
 
         self.crop_group = QButtonGroup(self)
@@ -3774,55 +4031,94 @@ class MainWindow(QMainWindow):
         cc.addLayout(crop_row)
         rl.addWidget(card_crop)
 
-        # Card 4: Compact Collapsible Online AI Drawer
+        # Card 4: Upgraded Gemini AI Online Pro Card
         card_on = QFrame()
         card_on.setObjectName("PanelCard")
         co = QVBoxLayout(card_on)
-        co.setContentsMargins(9, 6, 9, 6)
-        co.setSpacing(5)
+        co.setContentsMargins(10, 8, 10, 9)
+        co.setSpacing(6)
 
-        self.tgl_online_ai = ToggleRow("Gemini AI Online (Tùy chọn)", checked=False, accent="#a855f7")
+        hdr_g = QHBoxLayout()
+        hdr_g.setSpacing(6)
+        l_g = QLabel("GEMINI AI ONLINE PRO")
+        l_g.setObjectName("SectionTitle")
+        self.lbl_gemini_status = QLabel("CHƯA BẬT")
+        self.lbl_gemini_status.setStyleSheet(
+            "background-color: #1f2432; color: #94a3b8; border-radius: 4px; padding: 1px 6px; font-size: 9px; font-weight: 800;"
+        )
+        hdr_g.addWidget(l_g); hdr_g.addStretch(); hdr_g.addWidget(self.lbl_gemini_status)
+        co.addLayout(hdr_g)
+
+        self.tgl_online_ai = ToggleRow("Bật Gemini Vision Pro (1280px · 3 trục)", checked=False, accent="#a855f7")
         self.tgl_online_ai.toggled.connect(self._on_online_toggled)
         co.addWidget(self.tgl_online_ai)
 
         self.online_box = QWidget()
         ob = QVBoxLayout(self.online_box)
         ob.setContentsMargins(0, 2, 0, 2)
-        ob.setSpacing(5)
+        ob.setSpacing(6)
 
         key_row = QHBoxLayout()
+        key_row.setSpacing(4)
         self.txt_api_key = QLineEdit()
         self.txt_api_key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.txt_api_key.setPlaceholderText("Dán API Key (aistudio.google.com)...")
-        self.txt_api_key.editingFinished.connect(self._save_settings_now)
+        self.txt_api_key.setPlaceholderText("Dán Gemini API Key (aistudio.google.com)...")
+        self.txt_api_key.editingFinished.connect(self._on_api_key_changed)
         self.btn_toggle_key = QPushButton()
-        self.btn_toggle_key.setIcon(make_icon("eye", "#94a3b8", 15))
+        self.btn_toggle_key.setIcon(make_icon("eye", "#94a3b8", 14))
         self.btn_toggle_key.setToolTip("Hiện / ẩn API Key")
-        self.btn_toggle_key.setFixedSize(30, 28)
+        self.btn_toggle_key.setFixedSize(28, 28)
         self.btn_toggle_key.clicked.connect(self._toggle_api_key_visibility)
+        btn_test = QPushButton("Test")
+        btn_test.setFixedHeight(28)
+        btn_test.clicked.connect(self._test_online_api)
         key_row.addWidget(self.txt_api_key, 1)
         key_row.addWidget(self.btn_toggle_key)
+        key_row.addWidget(btn_test)
         ob.addLayout(key_row)
 
-        mod_row = QHBoxLayout()
         self.cmb_model = NoWheelComboBox()
-        self.cmb_model.setEditable(True)
-        self.cmb_model.addItems(["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"])
-        self.cmb_model.currentTextChanged.connect(self._save_settings_now)
-        btn_test = QPushButton("Test")
-        btn_test.clicked.connect(self._test_online_api)
-        mod_row.addWidget(self.cmb_model, 1)
-        mod_row.addWidget(btn_test)
-        ob.addLayout(mod_row)
+        for m_id, m_lbl in engine.GEMINI_ONLINE_MODELS:
+            self.cmb_model.addItem(m_lbl, m_id)
+        self.cmb_model.currentIndexChanged.connect(self._save_settings_now)
+        ob.addWidget(self.cmb_model)
 
-        self.btn_online_single = QPushButton("Phân tích Online riêng ảnh này")
+        strat_row = QHBoxLayout()
+        strat_row.setSpacing(5)
+        self.btn_on_smart = QPushButton("Ảnh khó (Tiết kiệm)")
+        self.btn_on_smart.setToolTip("Chạy GeoCalib trước, tự gửi ảnh khó/nghi ngờ lên Gemini Pro kiểm tra")
+        self.btn_on_all = QPushButton("Toàn bộ (Siêu kỹ ★)")
+        self.btn_on_all.setToolTip("Gửi toàn bộ ảnh qua Gemini Vision Pro 1280px (tự dự phòng Flash nếu quá tải)")
+        self.on_strat_grp = QButtonGroup(self)
+        for bs in (self.btn_on_smart, self.btn_on_all):
+            bs.setProperty("sensBtn", True)
+            bs.setCheckable(True)
+            bs.setFixedHeight(26)
+            self.on_strat_grp.addButton(bs)
+            bs.clicked.connect(self._save_settings_now)
+            strat_row.addWidget(bs, 1)
+        self.btn_on_all.setChecked(True)
+        ob.addLayout(strat_row)
+
+        self.btn_online_single = QPushButton(" ✦ Cân ảnh này bằng Gemini Pro")
         self.btn_online_single.setObjectName("OnlineBtn")
+        self.btn_online_single.setFixedHeight(31)
         self.btn_online_single.clicked.connect(self.analyze_current_online_once)
         ob.addWidget(self.btn_online_single)
 
         self.online_box.setVisible(False)
         co.addWidget(self.online_box)
         rl.addWidget(card_on)
+
+        # Compact Live AI Reason Strip (replaces old Info/Log tab cleanly without extra chrome!)
+        self.lbl_ai_note_compact = QLabel("Sẵn sàng · Nhấn [Cân ảnh này] hoặc [Cân toàn bộ (F5)].")
+        self.lbl_ai_note_compact.setWordWrap(True)
+        self.lbl_ai_note_compact.setStyleSheet(
+            "background-color: #0d1017; border: 1px solid #202532; border-radius: 8px; "
+            "color: #94a3b8; font-size: 10.6px; padding: 7px 9px;"
+        )
+        rl.addWidget(self.lbl_ai_note_compact)
+
         rl.addStretch()
         return self._wrap_scroll_panel(box)
 
@@ -4040,7 +4336,7 @@ class MainWindow(QMainWindow):
         self.log_box.setReadOnly(True)
         self.log_box.setMinimumHeight(200)
         self.log_box.setPlainText(
-            "CNT Tilt v8.2 Studio Pro đã sẵn sàng — Lõi cân thẳng v7.7.0 + Hiệu ứng quét trực tiếp trên ảnh!\n"
+            "CNT Tilt v8.3 Studio Pro đã sẵn sàng — Lõi cân thẳng v7.7.0 + Hiệu ứng quét trực tiếp trên ảnh!\n"
             "• Bấm nút xanh [Xuất] ở góc trên phải để chọn dung lượng, GPU & thêm Logo.\n"
             "• Toàn bộ công cụ AI, chỉnh tay và cắt khung đã gộp gọn chung 1 bảng."
         )
@@ -4058,8 +4354,8 @@ class MainWindow(QMainWindow):
         spn.setDecimals(2 if suffix == "°" else 1)
         spn.setSingleStep(0.1)
         spn.setSuffix(suffix)
-        spn.setFixedWidth(74)
-        spn.setAlignment(Qt.AlignmentFlag.AlignRight)
+        spn.setFixedWidth(64)
+        spn.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         btn_zero = QPushButton("0")
         btn_zero.setObjectName("MiniResetBtn")
@@ -4078,7 +4374,8 @@ class MainWindow(QMainWindow):
         return sld, spn
 
     def _select_inspector_tab(self, idx: int):
-        self.inspector_stack.setCurrentIndex(idx)
+        if self.inspector_stack is not None:
+            self.inspector_stack.setCurrentIndex(idx)
         if 0 <= idx < len(self.rail_buttons):
             self.rail_buttons[idx].setChecked(True)
 
@@ -4342,11 +4639,18 @@ class MainWindow(QMainWindow):
         return "wedding"
 
     def _get_ai_engine_mode(self) -> str:
-        if hasattr(self, "btn_eng_fast") and self.btn_eng_fast.isChecked():
-            return "cv_fast"
         if hasattr(self, "btn_eng_balanced") and self.btn_eng_balanced.isChecked():
             return "balanced"
         return "ultra"
+
+    def _get_online_model_id(self) -> str:
+        data = self.cmb_model.currentData()
+        return str(data) if data else engine._normalize_gemini_model_id(self.cmb_model.currentText())
+
+    def _get_online_strategy(self) -> str:
+        if hasattr(self, "btn_on_smart") and self.btn_on_smart.isChecked():
+            return "smart"
+        return "all"
 
     def refresh_ai_pro_pill(self):
         if not hasattr(self, "btn_ai_pro_pill"):
@@ -4435,7 +4739,8 @@ class MainWindow(QMainWindow):
             "crop_mode": self._get_crop_mode(),
             "online_ai": self.tgl_online_ai.isChecked(),
             "api_key": self.txt_api_key.text().strip(),
-            "online_model": self.cmb_model.currentText(),
+            "online_model": self._get_online_model_id(),
+            "online_strategy": self._get_online_strategy(),
         })
         self.history_mgr.save_settings(s)
 
@@ -4463,8 +4768,7 @@ class MainWindow(QMainWindow):
         self.btn_sens_thorough.setChecked(sens != "strict")
 
         eng_m = str(s.get("ai_engine", "ultra"))
-        self.btn_eng_fast.setChecked(eng_m == "cv_fast")
-        self.btn_eng_balanced.setChecked(eng_m in ("balanced", "auto"))
+        self.btn_eng_balanced.setChecked(eng_m in ("cv_fast", "balanced", "auto"))
         self.btn_eng_ultra.setChecked(eng_m not in ("cv_fast", "balanced", "auto"))
 
         self.tgl_auto_keystone.setChecked(bool(s.get("auto_keystone", False)))
@@ -4481,15 +4785,18 @@ class MainWindow(QMainWindow):
         self._preserve_sharpness = bool(s.get("preserve_sharpness", False))
 
         self.txt_api_key.setText(str(s.get("api_key", "")))
-        if s.get("online_model"):
-            idx = self.cmb_model.findText(str(s["online_model"]))
-            if idx >= 0:
-                self.cmb_model.setCurrentIndex(idx)
-            else:
-                self.cmb_model.setCurrentText(str(s["online_model"]))
+        m_saved = engine._normalize_gemini_model_id(str(s.get("online_model", "gemini-2.5-pro")))
+        idx_m = self.cmb_model.findData(m_saved)
+        if idx_m >= 0:
+            self.cmb_model.setCurrentIndex(idx_m)
+        strat = str(s.get("online_strategy", "all"))
+        if hasattr(self, "btn_on_smart") and hasattr(self, "btn_on_all"):
+            self.btn_on_smart.setChecked(strat == "smart")
+            self.btn_on_all.setChecked(strat != "smart")
         on_ai = bool(s.get("online_ai", False))
         self.tgl_online_ai.setChecked(on_ai)
         self.online_box.setVisible(on_ai)
+        self._refresh_gemini_status_pill()
 
     def _schedule_autosave(self):
         if not self.records:
@@ -4870,9 +5177,9 @@ class MainWindow(QMainWindow):
         n_warn = sum(1 for r in self.records if r.analysis and r.analysis.face_warning)
         if hasattr(self, "btn_f_all"):
             self.btn_f_all.setText(f"Tất cả ({total})" if total else "Tất cả")
-            self.btn_f_ok.setText(f"Cân ({n_ok})" if total else "Đã cân")
-            self.btn_f_skip.setText(f"0° ({n_skip})" if total else "Gốc 0°")
-            self.btn_f_warn.setText(f"⚠{n_warn}" if n_warn else "⚠")
+            self.btn_f_ok.setText(f"Đã cân ({n_ok})" if total else "Đã cân")
+            self.btn_f_skip.setText(f"Gốc 0° ({n_skip})" if total else "Gốc 0°")
+            self.btn_f_warn.setText(f"⚠ Lệch ({n_warn})" if n_warn else "⚠ Cảnh báo")
         if total == 0:
             self.lbl_counter.setText("Chưa có ảnh • Kéo thả hoặc mở thư mục ảnh để bắt đầu")
             return
@@ -4903,7 +5210,8 @@ class MainWindow(QMainWindow):
         self._prefetch_neighbors(row)
 
         info = engine.inspect_photo_info(rec.path)
-        self.lbl_photo_meta.setText(
+        if hasattr(self, "lbl_photo_meta"):
+            self.lbl_photo_meta.setText(
             f"• Tên file: {info['filename']}\n"
             f"• Dung lượng gốc: {info['size_mb']}\n"
             f"• Kích thước: {info['dimensions']}\n"
@@ -5060,7 +5368,7 @@ class MainWindow(QMainWindow):
 
     def _refresh_choice_card_labels(self):
         cur_m = self._get_mode()
-        self.btn_mode_wedding.setText(("✓  " if cur_m == "wedding" else "    ") + "Phóng sự cưới — An toàn, bảo vệ mặt & rèm")
+        self.btn_mode_wedding.setText(("✓  " if cur_m == "wedding" else "    ") + "Phóng sự cưới — An toàn, bảo vệ mặt && rèm")
         self.btn_mode_event.setText(("✓  " if cur_m == "event" else "    ") + "Sự kiện — Sân khấu, backdrop, tự đứng cột")
         self.btn_mode_graduation.setText(("✓  " if cur_m == "graduation" else "    ") + "Kỷ yếu — Tập thể đông, giữ tối đa khung")
 
@@ -5093,8 +5401,36 @@ class MainWindow(QMainWindow):
         self._save_settings_now()
         self._schedule_autosave()
 
+    def _refresh_gemini_status_pill(self):
+        if not hasattr(self, "lbl_gemini_status"):
+            return
+        on = self.tgl_online_ai.isChecked()
+        has_k = bool(self.txt_api_key.text().strip())
+        if on and has_k:
+            self.lbl_gemini_status.setText("● SẴN SÀNG")
+            self.lbl_gemini_status.setStyleSheet(
+                "background-color: rgba(168, 85, 247, 0.25); color: #e9d5ff; border: 1px solid #a855f7; "
+                "border-radius: 4px; padding: 1px 6px; font-size: 9px; font-weight: 800;"
+            )
+        elif on:
+            self.lbl_gemini_status.setText("CẦN API KEY")
+            self.lbl_gemini_status.setStyleSheet(
+                "background-color: rgba(245, 158, 11, 0.20); color: #fde68a; border: 1px solid #f59e0b; "
+                "border-radius: 4px; padding: 1px 6px; font-size: 9px; font-weight: 800;"
+            )
+        else:
+            self.lbl_gemini_status.setText("OFFLINE")
+            self.lbl_gemini_status.setStyleSheet(
+                "background-color: #1f2432; color: #94a3b8; border-radius: 4px; padding: 1px 6px; font-size: 9px; font-weight: 800;"
+            )
+
+    def _on_api_key_changed(self):
+        self._refresh_gemini_status_pill()
+        self._save_settings_now()
+
     def _on_online_toggled(self, checked: bool):
         self.online_box.setVisible(checked)
+        self._refresh_gemini_status_pill()
         self._save_settings_now()
 
     def _toggle_api_key_visibility(self):
@@ -5104,14 +5440,15 @@ class MainWindow(QMainWindow):
 
     def _test_online_api(self):
         key = self.txt_api_key.text().strip()
-        model = self.cmb_model.currentText()
+        model = self._get_online_model_id()
+        self._refresh_gemini_status_pill()
         self._save_settings_now()
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             ok, msg = engine.test_gemini_api_key(key, model)
         finally:
             QApplication.restoreOverrideCursor()
-        (QMessageBox.information if ok else QMessageBox.warning)(self, "Kiểm tra API Online", msg)
+        (QMessageBox.information if ok else QMessageBox.warning)(self, "Kiểm tra Gemini AI Pro", msg)
 
     # --- Manual Edits + Undo / Redo ---
     def _snap_params(self, rec: ImageRecord) -> Tuple[float, float, float, bool]:
@@ -5286,7 +5623,7 @@ class MainWindow(QMainWindow):
         rec.analyzed = True
         rec.params.angle_deg = engine.clean_zero(res.applied_angle)
         rec.params.v_tilt = engine.clean_zero(res.applied_v_tilt)
-        rec.params.h_tilt = 0.0
+        rec.params.h_tilt = engine.clean_zero(getattr(res, "applied_h_tilt", 0.0))
         rec.params.crop_mode = self._get_crop_mode()
         rec.params.is_manual = False
         self._update_single_list_row(idx)
@@ -5355,7 +5692,7 @@ class MainWindow(QMainWindow):
             auto_keystone=self.tgl_auto_keystone.isChecked(), crop_mode=self._get_crop_mode(),
             detect_faces=self.tgl_face_safe.isChecked(), face_safe_backoff=self.tgl_face_backoff.isChecked(),
             max_crop_loss_pct=float(self.spin_max_loss.value()),
-            online_ai=use_online, api_key=api_key, online_model=self.cmb_model.currentText(),
+            online_ai=use_online, api_key=api_key, online_model=self._get_online_model_id(), online_strategy=("all" if force_online else self._get_online_strategy()),
             max_workers=self._threads, indices=indices, ai_engine=self._get_ai_engine_mode(),
         )
         self._analyze_worker.item_done.connect(self._on_batch_analyze_item)
@@ -5633,6 +5970,8 @@ class MainWindow(QMainWindow):
     def _log(self, text: str):
         if hasattr(self, "log_box"):
             self.log_box.setPlainText(text)
+        if hasattr(self, "lbl_ai_note_compact"):
+            self.lbl_ai_note_compact.setText(text.strip())
 
 
 def _load_app_window_icon() -> QIcon:
@@ -5651,6 +5990,25 @@ def _load_app_window_icon() -> QIcon:
 
 
 def main():
+    if "--cleanup-update" in sys.argv:
+        try:
+            ci = sys.argv.index("--cleanup-update")
+            p_del = sys.argv[ci + 1] if (ci + 1 < len(sys.argv)) else ""
+            if p_del:
+                def _bg_del(fp: str):
+                    for _ in range(20):
+                        time.sleep(0.5)
+                        try:
+                            if os.path.isfile(fp):
+                                os.remove(fp)
+                            if not os.path.exists(fp):
+                                break
+                        except Exception:
+                            pass
+                threading.Thread(target=_bg_del, args=(p_del,), daemon=True).start()
+        except Exception:
+            pass
+
     # Ensure Windows 11 taskbar displays the custom CNT Tilt icon cleanly
     if sys.platform.startswith("win"):
         try:
